@@ -7,7 +7,7 @@ import { execFile } from 'node:child_process';
 import { db } from '../db/schema.js';
 import { config } from '../config.js';
 import { caseDir } from './settings.js';
-import { embedBatch } from './embeddings.js';
+import { embedBatch, isEmbeddingModelPulling } from './embeddings.js';
 
 export interface KbSection {
   heading: string;
@@ -532,6 +532,8 @@ let workerRunning = false;
 
 export async function runKbQueue() {
   if (workerRunning || !config.KB_ENABLED) return;
+  // 嵌入模型正在下载：暂停索引，下载完成后自动继续
+  if (isEmbeddingModelPulling()) return;
   workerRunning = true;
   try {
     // 每轮处理一小批，兼顾吞吐与事件循环响应

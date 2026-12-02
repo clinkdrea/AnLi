@@ -32,6 +32,15 @@ interface KbStatus {
   modelReady: boolean;
   remoteConfigured: boolean;
   error?: string;
+  pull?: {
+    model: string;
+    status: 'pulling' | 'done' | 'error';
+    completed: number;
+    total: number;
+    percent: number;
+    statusText?: string;
+    error?: string;
+  } | null;
 }
 
 const STATUS_META: Record<string, { label: string; cls: string }> = {
@@ -304,7 +313,9 @@ export default function KnowledgeTab({ caseId }: { caseId: string }) {
             <span>模型状态</span>
             {kbStatus && (embedReady
               ? <span className="flex items-center gap-1 text-emerald-600"><CheckCircle2 className="w-3.5 h-3.5" /> 可用</span>
-              : <span className="flex items-center gap-1 text-red-500"><AlertTriangle className="w-3.5 h-3.5" /> 未就绪</span>)}
+              : kbStatus.pull?.status === 'pulling'
+                ? <span className="flex items-center gap-1 text-blue-600"><Loader2 className="w-3.5 h-3.5 animate-spin" /> 下载中 {kbStatus.pull.percent}%</span>
+                : <span className="flex items-center gap-1 text-red-500"><AlertTriangle className="w-3.5 h-3.5" /> 未就绪</span>)}
           </div>
           <div className="flex items-center justify-between">
             <span>已索引片段</span><span className="text-slate-700">{totalChunks}</span>
@@ -342,10 +353,41 @@ export default function KnowledgeTab({ caseId }: { caseId: string }) {
           </div>
         )}
         {kbStatus && !embedReady && (
-          <div className="text-xs text-red-600 bg-red-50 border border-red-200 rounded px-3 py-2">
-            本地未检测到嵌入模型「{kbStatus.model}」。请执行
-            <code className="mx-1 px-1 bg-white rounded">ollama pull {kbStatus.model}</code>。
-          </div>
+          !kbStatus.online ? (
+            <div className="text-xs text-red-600 bg-red-50 border border-red-200 rounded px-3 py-2">
+              未连接到本地 Ollama{kbStatus.error ? `（${kbStatus.error}）` : ''}，请先启动 Ollama。
+            </div>
+          ) : kbStatus.pull?.status === 'pulling' ? (
+            <div className="text-xs text-blue-700 bg-blue-50 border border-blue-200 rounded px-3 py-2 space-y-1.5">
+              <div className="flex items-center gap-1">
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                正在自动下载嵌入模型「{kbStatus.model}」{kbStatus.pull.percent}%
+                {kbStatus.pull.total > 0 && (
+                  <span className="text-blue-500/80">
+                    （{(kbStatus.pull.completed / 1048576).toFixed(0)} / {(kbStatus.pull.total / 1048576).toFixed(0)} MB）
+                  </span>
+                )}
+              </div>
+              <div className="h-1.5 bg-white rounded overflow-hidden">
+                <div className="h-full bg-blue-500 transition-all"
+                  style={{ width: `${Math.max(2, kbStatus.pull.percent)}%` }} />
+              </div>
+              <div className="text-[11px] text-blue-600/80">下载完成后会自动继续索引，无需手动操作。</div>
+            </div>
+          ) : kbStatus.pull?.status === 'error' ? (
+            <div className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded px-3 py-2">
+              自动下载嵌入模型「{kbStatus.model}」失败：{kbStatus.pull.error || '未知错误'}
+              <div className="text-[11px] mt-1">
+                稍后会自动重试，也可执行
+                <code className="mx-1 px-1 bg-white rounded">ollama pull {kbStatus.model}</code>。
+              </div>
+            </div>
+          ) : (
+            <div className="text-xs text-blue-700 bg-blue-50 border border-blue-200 rounded px-3 py-2 flex items-center gap-1">
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              正在准备自动下载嵌入模型「{kbStatus.model}」…
+            </div>
+          )
         )}
         {error && <div className="text-xs text-red-600">{error}</div>}
         </div>
