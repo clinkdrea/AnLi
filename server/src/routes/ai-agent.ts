@@ -221,7 +221,10 @@ export default async function aiAgentRoutes(app: FastifyInstance) {
     const skills = Array.isArray(body.skills) ? body.skills.slice(0, 10).map(String) : undefined;
 
     try {
-      const r = await agentChat({ caseId, message, history, model: body.model, skills });
+      const r = await agentChat({
+        caseId, message, history, model: body.model, skills,
+        actor: { id: req.user!.id, role: req.user!.role },
+      });
       return r;
     } catch (e: any) {
       req.log.error(e, 'agent chat failed');

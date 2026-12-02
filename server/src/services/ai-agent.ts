@@ -5,8 +5,14 @@
 import { db } from '../db/schema.js';
 import { config } from '../config.js';
 import { buildSkillsPrompt } from './legal-skills.js';
+import { buildRetrievedContext, type Citation } from './kb.js';
+import { hasReadyKb } from './kb-ingest.js';
 
-export interface AgentMsg { role: 'system' | 'user' | 'assistant'; content: string }
+export interface AgentMsg {
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+  citations?: Citation[];
+}
 
 // 上下文预算（字节，粗略控制，避免撑爆本地模型窗口）
 const NOTE_BUDGET = 8 * 1024;        // 案情记录总量
@@ -40,6 +46,7 @@ export function buildCaseContext(caseId: number): string {
   const c = db.prepare('SELECT * FROM cases WHERE id = ?').get(caseId) as any;
   if (!c) throw new Error('案件不存在');
 
+  const kbReady = hasReadyKb(caseId);
   const lines: string[] = [];
   lines.push(`【案件档案】`);
   lines.push(`案件编号：${c.case_no}`);
@@ -129,22 +136,25 @@ export function buildCaseContext(caseId: number): string {
       const sizeKb = f.size ? `${Math.round(f.size / 1024)}KB` : '';
       lines.push(`  - ${f.file_name}（${f.mime_type || '未知类型'}${sizeKb ? '，' + sizeKb : ''}，OCR：${f.ocr_status}）`);
     }
-    const ocrBlocks: string[] = [];
-    let used = 0;
-    for (const f of files) {
-      if (f.ocr_status !== 'done' || !f.ocr_text) continue;
-      let text = String(f.ocr_text).trim();
-      if (!text) continue;
-      const budgetLeft = OCR_BUDGET - used;
-      if (budgetLeft <= 100) break;
-      if (text.length > budgetLeft - 200) text = text.slice(0, budgetLeft - 200) + '…';
-      const block = `  ▼ 文件「${f.file_name}」OCR 识别内容：\n${text.split('\n').map((l) => '    ' + l).join('\n')}`;
-      ocrBlocks.push(block);
-      used += block.length;
-    }
-    if (ocrBlocks.length) {
-      lines.push('\n【图片文件 OCR 文本】');
-      lines.push(...ocrBlocks);
+    // 已启用知识库时，不再把 OCR 全文硬塞进提示词，改为按问题检索后注入
+    if (!kbReady) {
+      const ocrBlocks: string[] = [];
+      let used = 0;
+      for (const f of files) {
+        if (f.ocr_status !== 'done' || !f.ocr_text) continue;
+        let text = String(f.ocr_text).trim();
+        if (!text) continue;
+        const budgetLeft = OCR_BUDGET - used;
+        if (budgetLeft <= 100) break;
+        if (text.length > budgetLeft - 200) text = text.slice(0, budgetLeft - 200) + '…';
+        const block = `  ▼ 文件「${f.file_name}」OCR 识别内容：\n${text.split('\n').map((l) => '    ' + l).join('\n')}`;
+        ocrBlocks.push(block);
+        used += block.length;
+      }
+      if (ocrBlocks.length) {
+        lines.push('\n【图片文件 OCR 文本】');
+        lines.push(...ocrBlocks);
+      }
     }
   }
 
@@ -208,10 +218,20 @@ export interface AgentChatInput {
   history?: AgentMsg[];
   model?: string;
   skills?: string[]; // 指定本次启用的 skill 名称；不传则用服务端开关配置
+  actor?: { id: number; role: string }; // 调用者，用于服务层再做一次案件权限校验
 }
 
-export async function agentChat(input: AgentChatInput): Promise<{ reply: string; model: string }> {
+export async function agentChat(
+  input: AgentChatInput,
+): Promise<{ reply: string; model: string; citations: Citation[] }> {
   const model = input.model?.trim() || config.AI_MODEL;
+
+  // 服务层二次权限校验，避免未来新增调用方时只依赖路由层
+  if (input.caseId && input.actor && input.actor.role !== 'admin') {
+    const member = db.prepare('SELECT 1 FROM case_members WHERE case_id = ? AND user_id = ?')
+      .get(input.caseId, input.actor.id);
+    if (!member) throw new Error('无权访问该案件');
+  }
 
   // 系统提示：律师 Agent 定位 + 案件上下文 + skill 指令
   const sysParts: string[] = [
@@ -227,10 +247,38 @@ export async function agentChat(input: AgentChatInput): Promise<{ reply: string;
   } else {
     sysParts.push('\n当前未选择具体案件，按通用法律咨询/办案助手模式回答；如问题需要个案信息，请提示用户先选择案件。');
   }
+
+  // 案件知识库检索：命中片段注入系统提示，并返回引用来源
+  let citations: Citation[] = [];
+  if (config.KB_ENABLED && input.caseId) {
+    try {
+      const kb = await buildRetrievedContext(input.caseId, input.message, config.KB_TOP_K);
+      if (kb.count) {
+        citations = kb.citations;
+        sysParts.push('\n【检索片段】\n' + kb.text);
+        sysParts.push(
+          '\n【引用要求】\n' +
+          '1. 只能依据【案件档案】和【检索片段】回答；材料不足时明确回答「档案未提及」。\n' +
+          '2. 每条事实后用 [来源: 文件名 第X页] 标注，不得编造法条编号、案号或司法解释名称。'
+        );
+      } else if (hasReadyKb(input.caseId)) {
+        sysParts.push(
+          '\n【检索片段】\n本案知识库未检索到与问题直接相关的片段；材料不足时请明确回答「档案未提及」。'
+        );
+      }
+    } catch (e: any) {
+      // 知识库不可用不应阻断正常对话
+      console.warn('[KB] 检索失败，回退普通上下文:', e?.message || e);
+    }
+  }
+
   const skillsPrompt = buildSkillsPrompt(input.skills);
   if (skillsPrompt) sysParts.push('\n' + skillsPrompt);
 
-  const history = (input.history || []).filter((m) => m && m.content).slice(-HISTORY_LIMIT);
+  const history = (input.history || [])
+    .filter((m) => m && m.content)
+    .slice(-HISTORY_LIMIT)
+    .map((m) => ({ role: m.role, content: m.content }));
   const messages: AgentMsg[] = [
     { role: 'system', content: sysParts.join('\n') },
     ...history,
@@ -251,7 +299,7 @@ export async function agentChat(input: AgentChatInput): Promise<{ reply: string;
       throw ollamaErr;
     }
   }
-  return { reply, model: usedModel };
+  return { reply, model: usedModel, citations };
 }
 
 // ---------------- 聊天线程持久化 ----------------
@@ -314,15 +362,26 @@ export function updateThread(userId: number, threadId: number, patch: { case_id?
 
 export function getThreadMessages(threadId: number): AgentMsg[] {
   const rows = db.prepare(
-    'SELECT role, content FROM ai_thread_messages WHERE thread_id = ? ORDER BY id ASC'
-  ).all(threadId) as { role: string; content: string }[];
-  return rows.map((r) => ({ role: r.role as any, content: r.content }));
+    'SELECT role, content, citations FROM ai_thread_messages WHERE thread_id = ? ORDER BY id ASC'
+  ).all(threadId) as { role: string; content: string; citations: string | null }[];
+  return rows.map((r) => {
+    const msg: AgentMsg = { role: r.role as any, content: r.content };
+    if (r.citations) {
+      try { msg.citations = JSON.parse(r.citations); } catch { /* 忽略损坏的引用数据 */ }
+    }
+    return msg;
+  });
 }
 
-export function appendThreadMessage(threadId: number, role: 'user' | 'assistant', content: string) {
+export function appendThreadMessage(
+  threadId: number,
+  role: 'user' | 'assistant',
+  content: string,
+  citations?: Citation[],
+) {
   db.prepare(
-    'INSERT INTO ai_thread_messages (thread_id, role, content) VALUES (?, ?, ?)'
-  ).run(threadId, role, content);
+    'INSERT INTO ai_thread_messages (thread_id, role, content, citations) VALUES (?, ?, ?, ?)'
+  ).run(threadId, role, content, citations?.length ? JSON.stringify(citations) : null);
   db.prepare('UPDATE ai_threads SET last_used_at = datetime(\'now\'), updated_at = datetime(\'now\') WHERE id = ?').run(threadId);
 }
 
@@ -332,7 +391,7 @@ export async function chatInThread(
   threadId: number,
   message: string,
   opts: { model?: string; skills?: string[] } = {},
-): Promise<{ reply: string; model: string }> {
+): Promise<{ reply: string; model: string; citations: Citation[] }> {
   const thread = getThread(userId, threadId);
   if (!thread) throw new Error('线程不存在');
 
@@ -346,14 +405,16 @@ export async function chatInThread(
 
   appendThreadMessage(threadId, 'user', message);
 
+  const actorRow = db.prepare('SELECT id, role FROM users WHERE id = ?').get(userId) as any;
   const result = await agentChat({
     caseId: thread.case_id,
     message,
     history,
     model: opts.model || thread.model || undefined,
     skills: opts.skills,
+    actor: actorRow ? { id: actorRow.id, role: actorRow.role } : undefined,
   });
 
-  appendThreadMessage(threadId, 'assistant', result.reply);
+  appendThreadMessage(threadId, 'assistant', result.reply, result.citations);
   return result;
 }

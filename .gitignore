@@ -5,6 +5,7 @@ node_modules/
 dist/
 client/dist/
 server/dist/
+*.tsbuildinfo
 
 # ===== 敏感数据（禁止上传 GitHub）=====
 # 数据库（账号、当事人、案件信息）

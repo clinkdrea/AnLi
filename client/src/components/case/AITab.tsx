@@ -25,7 +25,7 @@ export default function AITab({ caseId }: { caseId: string }) {
         body: JSON.stringify({ message: userMsg }),
       }).then((res) => res.json());
       if (r.error) setMessages((m) => [...m, { role: 'assistant', content: `⚠️ ${r.error}` }]);
-      else setMessages((m) => [...m, { role: 'assistant', content: r.reply }]);
+      else setMessages((m) => [...m, { role: 'assistant', content: r.reply, citations: r.citations || [] }]);
     } catch (e: any) {
       setMessages((m) => [...m, { role: 'assistant', content: `⚠️ 请求失败：${e.message}` }]);
     } finally { setLoading(false); }
@@ -47,8 +47,19 @@ export default function AITab({ caseId }: { caseId: string }) {
             <div className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 ${m.role === 'user' ? 'bg-amber-500' : 'bg-slate-600'}`}>
               {m.role === 'user' ? <User className="w-4 h-4 text-white" /> : <Bot className="w-4 h-4 text-white" />}
             </div>
-            <div className={`max-w-[75%] rounded-lg px-3 py-2 text-sm whitespace-pre-wrap ${m.role === 'user' ? 'bg-amber-500 text-white' : 'bg-slate-100'}`}>
-              {m.content}
+            <div className={`max-w-[75%] flex flex-col gap-1 ${m.role === 'user' ? 'items-end' : 'items-start'}`}>
+              <div className={`rounded-lg px-3 py-2 text-sm whitespace-pre-wrap ${m.role === 'user' ? 'bg-amber-500 text-white' : 'bg-slate-100'}`}>
+                {m.content}
+              </div>
+              {m.role === 'assistant' && m.citations?.length > 0 && (
+                <div className="flex flex-wrap gap-1">
+                  {m.citations.map((c: any, ci: number) => (
+                    <span key={ci} className="text-[11px] px-2 py-0.5 rounded-full bg-white border border-slate-200 text-slate-500">
+                      来源：{c.title}{c.page ? ` 第${c.page}页` : ''}
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         ))}

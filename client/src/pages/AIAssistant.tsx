@@ -5,7 +5,8 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 
-interface Msg { role: 'user' | 'assistant'; content: string }
+interface Citation { docId?: number; title: string; page?: number | null; heading?: string | null }
+interface Msg { role: 'user' | 'assistant'; content: string; citations?: Citation[] }
 interface Skill {
   name: string; description: string; version: string; author: string;
   enabled: boolean; isDefault: boolean;
@@ -162,7 +163,7 @@ export default function AIAssistant() {
           skills: enabledSkills.map((s) => s.name),
         }),
       });
-      setMessages((arr) => [...arr, { role: 'assistant', content: d.reply || '（无回复）' }]);
+      setMessages((arr) => [...arr, { role: 'assistant', content: d.reply || '（无回复）', citations: d.citations || [] }]);
       // 刷新线程列表以更新标题/排序
       loadThreads();
     } catch (e: any) {
@@ -357,9 +358,21 @@ export default function AIAssistant() {
                   m.role === 'user' ? 'bg-slate-700 text-white' : 'bg-amber-100 text-amber-700'}`}>
                   {m.role === 'user' ? <User className="w-4 h-4" /> : <Bot className="w-4 h-4" />}
                 </div>
-                <div className={`max-w-[80%] rounded-lg px-4 py-2.5 text-sm whitespace-pre-wrap leading-relaxed ${
-                  m.role === 'user' ? 'bg-amber-500 text-white' : 'bg-slate-100 text-slate-800'}`}>
-                  {m.content}
+                <div className={`max-w-[80%] flex flex-col gap-1.5 ${m.role === 'user' ? 'items-end' : 'items-start'}`}>
+                  <div className={`rounded-lg px-4 py-2.5 text-sm whitespace-pre-wrap leading-relaxed ${
+                    m.role === 'user' ? 'bg-amber-500 text-white' : 'bg-slate-100 text-slate-800'}`}>
+                    {m.content}
+                  </div>
+                  {m.role === 'assistant' && m.citations && m.citations.length > 0 && (
+                    <div className="flex flex-wrap gap-1">
+                      {m.citations.map((c, ci) => (
+                        <span key={ci}
+                          className="text-[11px] px-2 py-0.5 rounded-full bg-white border border-slate-200 text-slate-500">
+                          来源：{c.title}{c.page ? ` 第${c.page}页` : ''}{c.heading ? ` · ${c.heading}` : ''}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </div>
             ))

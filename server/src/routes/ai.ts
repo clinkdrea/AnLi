@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { db } from '../db/schema.js';
-import { chat, getConversation } from '../services/ai.js';
+import { getConversation } from '../services/ai.js';
+import { agentChat } from '../services/ai-agent.js';
 import { isCaseMember } from '../plugins/auth.js';
 
 export default async function aiRoutes(app: FastifyInstance) {
@@ -15,8 +16,28 @@ export default async function aiRoutes(app: FastifyInstance) {
 
     const history = getConversation(cid);
     try {
-      const replyText = await chat(cid, message.trim(), history);
-      return { reply: replyText };
+      // 统一走律师 Agent：携带案件上下文、知识库检索片段与引用
+      const r = await agentChat({
+        caseId: cid,
+        message: message.trim(),
+        history,
+        actor: { id: req.user!.id, role: req.user!.role },
+      });
+
+      const existing = db.prepare('SELECT messages FROM ai_conversations WHERE case_id = ?').get(cid) as any;
+      const allMsgs = existing ? JSON.parse(existing.messages) : [];
+      allMsgs.push({ role: 'user', content: message.trim() });
+      allMsgs.push({ role: 'assistant', content: r.reply, citations: r.citations });
+      const payload = JSON.stringify(allMsgs.slice(-50));
+      if (existing) {
+        db.prepare('UPDATE ai_conversations SET model = ?, messages = ?, updated_at = datetime(\'now\') WHERE case_id = ?')
+          .run(r.model, payload, cid);
+      } else {
+        db.prepare('INSERT INTO ai_conversations (case_id, model, messages) VALUES (?, ?, ?)')
+          .run(cid, r.model, payload);
+      }
+
+      return { reply: r.reply, citations: r.citations };
     } catch (e: any) {
       return reply.status(503).send({ error: e.message });
     }
