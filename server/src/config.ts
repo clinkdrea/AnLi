@@ -59,4 +59,6 @@ export const config = {
   KB_MIN_SCORE: Number(process.env.KB_MIN_SCORE || 0.2),
   // 每轮索引处理的文档数（大批量案卷可适当调大）
   KB_INDEX_BATCH: Number(process.env.KB_INDEX_BATCH || 10),
+  // 知识库自动解析引擎：rapidocr 通用；docling 更适合版面/表格复杂的 PDF
+  KB_OCR_ENGINE: process.env.KB_OCR_ENGINE || 'rapidocr',
 };

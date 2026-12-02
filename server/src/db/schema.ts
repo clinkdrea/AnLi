@@ -37,6 +37,7 @@ export function initDb() {
       current_stage TEXT,
       status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','closed','archived')),
       folder_path TEXT NOT NULL,
+      kb_enabled INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       closed_at TEXT,
       close_method TEXT
@@ -311,6 +312,7 @@ export function initDb() {
       title TEXT NOT NULL,
       mime_type TEXT,
       raw_text TEXT,                           -- 手动文档原文；文件/记录索引成功后清空
+      parse_job_id INTEGER,                    -- 自动解析对应的 OCR 任务 id（图片/扫描 PDF）
       content_hash TEXT NOT NULL DEFAULT '',   -- 正文 + 模型 + 切块参数，用于增量跳过
       status TEXT NOT NULL DEFAULT 'pending'
         CHECK(status IN ('pending','indexing','ready','stale','failed','skipped')),
@@ -643,6 +645,18 @@ export function initDb() {
   const threadMsgCols = db.prepare('PRAGMA table_info(ai_thread_messages)').all() as { name: string }[];
   if (!threadMsgCols.some((c) => c.name === 'citations')) {
     db.exec('ALTER TABLE ai_thread_messages ADD COLUMN citations TEXT');
+  }
+
+  // 老库迁移：知识库文档记录自动解析任务
+  const kbDocCols = db.prepare('PRAGMA table_info(kb_docs)').all() as { name: string }[];
+  if (!kbDocCols.some((c) => c.name === 'parse_job_id')) {
+    db.exec('ALTER TABLE kb_docs ADD COLUMN parse_job_id INTEGER');
+  }
+
+  // 老库迁移：案件知识库默认关闭，只有用户点击「一键入库」后才自动同步新资料
+  const caseKbCols = db.prepare('PRAGMA table_info(cases)').all() as { name: string }[];
+  if (!caseKbCols.some((c) => c.name === 'kb_enabled')) {
+    db.exec('ALTER TABLE cases ADD COLUMN kb_enabled INTEGER NOT NULL DEFAULT 0');
   }
 }
 

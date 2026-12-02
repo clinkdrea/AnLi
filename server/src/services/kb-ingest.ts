@@ -47,6 +47,16 @@ export function hasReadyKb(caseId: number): boolean {
   return !!db.prepare("SELECT 1 FROM kb_docs WHERE case_id = ? AND status = 'ready' LIMIT 1").get(caseId);
 }
 
+// 只有用户显式启用过知识库的案件，才自动同步新上传文件/OCR 结果，避免全库自动索引
+export function isKbEnabledForCase(caseId: number): boolean {
+  const row = db.prepare('SELECT kb_enabled FROM cases WHERE id = ?').get(caseId) as any;
+  return !!row?.kb_enabled;
+}
+
+export function enableKbForCase(caseId: number) {
+  db.prepare('UPDATE cases SET kb_enabled = 1 WHERE id = ?').run(caseId);
+}
+
 export function isSupportedFile(fileName: string): boolean {
   return SUPPORTED_EXTS.has(path.extname(fileName).toLowerCase());
 }
@@ -151,6 +161,15 @@ const DOCX_PY = [
   '        print("\\t".join(c.text.strip() for c in row.cells))',
 ].join('\n');
 
+// 文字层 PDF 的兜底抽取（与 kb-pipeline 的探测保持一致）
+const PDF_TEXT_PY = [
+  'import sys, fitz',
+  'd = fitz.open(sys.argv[1])',
+  'for p in d:',
+  '    print(p.get_text())',
+  'd.close()',
+].join('\n');
+
 interface LoadedSource {
   title: string;
   sections: KbSection[];
@@ -207,16 +226,22 @@ async function loadFileSource(sourceId: string, fallbackTitle: string): Promise<
       return { title, sections: splitSections(ocr.ocr_text, null) };
     }
 
-    // 没有 OCR 时尝试 pdftotext（如已安装），仍然失败则给出可操作提示
+    // 没有 OCR 时先尝试 pdftotext，再用 PyMuPDF 兜底；都没有文字才要求 OCR
     if (fs.existsSync(fullPath)) {
       try {
         const text = await run('pdftotext', ['-layout', fullPath, '-'], 120_000);
         if (text.trim()) return { title, sections: splitSections(text, null) };
       } catch {
+        // 忽略，继续用 PyMuPDF
+      }
+      try {
+        const text = await run(findPython(), ['-c', PDF_TEXT_PY, fullPath], 120_000);
+        if (text.trim()) return { title, sections: splitSections(text, null) };
+      } catch {
         // 忽略，走统一提示
       }
     }
-    throw new Error('PDF 尚未完成 OCR，请先在「OCR 中心」处理后再索引');
+    throw new Error('PDF 尚未完成 OCR，请在「知识库」中点击一键入库自动解析');
   }
 
   if (ext === '.docx') {
@@ -323,7 +348,8 @@ async function processDoc(docId: number) {
 
 // ---------------- 入队 / 清理 ----------------
 
-export function enqueueFileIndex(caseId: number, fileId: number) {
+export function enqueueFileIndex(caseId: number, fileId: number, opts: { force?: boolean } = {}) {
+  if (!opts.force && !isKbEnabledForCase(caseId)) return;
   const file = db.prepare('SELECT file_name FROM file_records WHERE id = ?').get(fileId) as any;
   if (!file) return;
   if (!isSupportedFile(file.file_name)) return;
@@ -342,7 +368,8 @@ export function renameFileDoc(caseId: number, fileId: number, title: string) {
   ).run(title, caseId, String(fileId));
 }
 
-export function enqueueNoteIndex(caseId: number, noteId: number) {
+export function enqueueNoteIndex(caseId: number, noteId: number, opts: { force?: boolean } = {}) {
+  if (!opts.force && !isKbEnabledForCase(caseId)) return;
   const note = db.prepare('SELECT content FROM case_notes WHERE id = ?').get(noteId) as any;
   if (!note) return;
   db.prepare(
@@ -360,46 +387,14 @@ export function deleteKbDoc(caseId: number, sourceType: 'file' | 'note' | 'manua
 }
 
 export function createManualDoc(caseId: number, title: string, content: string): number {
+  // 手动新增文本即视为启用该案件知识库
+  db.prepare('UPDATE cases SET kb_enabled = 1 WHERE id = ?').run(caseId);
   const sourceId = `manual-${crypto.randomUUID()}`;
   const info = db.prepare(
     `INSERT INTO kb_docs (case_id, source_type, source_id, title, raw_text, status)
      VALUES (?, 'manual', ?, ?, ?, 'pending')`
   ).run(caseId, sourceId, title, content);
   return Number(info.lastInsertRowid);
-}
-
-// 把案件现有文件与案情记录全部入队；已存在的文档重置为待索引
-export function enqueueAllSources(caseId: number): { files: number; notes: number } {
-  // 清理已从案件文件夹/案情记录中删除、但知识库仍残留的孤儿文档
-  db.prepare(
-    `DELETE FROM kb_docs
-     WHERE case_id = ? AND source_type = 'file'
-       AND NOT EXISTS (SELECT 1 FROM file_records f WHERE f.id = CAST(kb_docs.source_id AS INTEGER))`
-  ).run(caseId);
-  db.prepare(
-    `DELETE FROM kb_docs
-     WHERE case_id = ? AND source_type = 'note'
-       AND NOT EXISTS (SELECT 1 FROM case_notes n WHERE n.id = CAST(kb_docs.source_id AS INTEGER))`
-  ).run(caseId);
-
-  const files = db.prepare('SELECT id, file_name FROM file_records WHERE case_id = ?').all(caseId) as any[];
-  let fileCount = 0;
-  for (const f of files) {
-    if (!isSupportedFile(f.file_name)) continue;
-    enqueueFileIndex(caseId, f.id);
-    fileCount++;
-  }
-
-  const notes = db.prepare('SELECT id FROM case_notes WHERE case_id = ?').all(caseId) as any[];
-  for (const n of notes) enqueueNoteIndex(caseId, n.id);
-
-  // 手动文档与已有文档统一重置，强制重新抽取
-  db.prepare(
-    `UPDATE kb_docs SET status = 'pending', content_hash = '', error = NULL, updated_at = datetime('now')
-     WHERE case_id = ? AND status != 'indexing'`
-  ).run(caseId);
-
-  return { files: fileCount, notes: notes.length };
 }
 
 // ---------------- 后台队列 ----------------
@@ -415,7 +410,7 @@ export async function runKbQueue() {
     for (let i = 0; i < batch; i++) {
       const next = db.prepare(
         `SELECT id FROM kb_docs WHERE status IN ('pending','stale')
-         ORDER BY updated_at ASC LIMIT 1`
+         ORDER BY updated_at DESC LIMIT 1`
       ).get() as any;
       if (!next) break;
       await processDoc(next.id);
