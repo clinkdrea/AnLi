@@ -4,6 +4,7 @@ import { config } from '../config.js';
 import { isCaseMember } from '../plugins/auth.js';
 import { logAudit } from '../services/audit.js';
 import { getEmbeddingStatus } from '../services/embeddings.js';
+import { retrieve } from '../services/kb.js';
 import {
   createManualDoc, enqueueAllSources,
 } from '../services/kb-ingest.js';
@@ -75,6 +76,21 @@ export default async function kbRoutes(app: FastifyInstance) {
     const r = enqueueAllSources(cid);
     logAudit(req.user!.id, 'kb_reindex', 'case', cid, `files=${r.files}, notes=${r.notes}`);
     return { ok: true, ...r };
+  });
+
+  // 检索测试：返回命中的切片与分数，便于律师核对索引质量
+  app.get('/api/cases/:id/kb/search', async (req, reply) => {
+    const cid = Number((req.params as any).id);
+    if (!canAccessCase(req, reply, cid)) return;
+
+    const { q, k } = req.query as { q?: string; k?: string };
+    if (!q?.trim()) return { chunks: [] };
+    try {
+      const chunks = await retrieve(cid, q.trim(), { k: Number(k) || config.KB_TOP_K });
+      return { chunks };
+    } catch (e: any) {
+      return reply.status(503).send({ error: e?.message || '检索失败' });
+    }
   });
 
   // 单文档重试
