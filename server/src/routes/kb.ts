@@ -20,6 +20,21 @@ function canAccessCase(req: FastifyRequest, reply: FastifyReply, caseId: number)
 
 const NO_PARSE_EXT = new Set(['txt', 'md', 'markdown', 'csv', 'json', 'log', 'docx']);
 
+// 支持 *.pdf、*判决*、?.docx 这类通配符；不含通配符时按包含匹配
+function matchesKeyword(text: string, pattern: string): boolean {
+  const value = String(text || '');
+  const p = String(pattern || '').trim();
+  if (!p) return true;
+  if (!p.includes('*') && !p.includes('?')) {
+    return value.toLowerCase().includes(p.toLowerCase());
+  }
+  const escaped = p
+    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*/g, '.*')
+    .replace(/\?/g, '.');
+  return new RegExp(`^${escaped}$`, 'i').test(value);
+}
+
 // 前端筛选用：把解析状态和索引状态合并成用户能理解的阶段
 function displayStageKey(d: any): string {
   if (d.parse_status === 'failed') return 'parse_failed';
@@ -104,10 +119,8 @@ export default async function kbRoutes(app: FastifyInstance) {
       filtered = filtered.filter((d) => displayStageKey(d) === stage);
     }
     if (q && String(q).trim()) {
-      const kw = String(q).trim().toLowerCase();
       filtered = filtered.filter((d) =>
-        String(d.title || '').toLowerCase().includes(kw)
-        || String(d.file_name || '').toLowerCase().includes(kw)
+        matchesKeyword(d.title, String(q)) || matchesKeyword(d.file_name, String(q))
       );
     }
 

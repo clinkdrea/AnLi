@@ -350,7 +350,7 @@ export default function KnowledgeTab({ caseId }: { caseId: string }) {
             </select>
             <input value={filters.q}
               onChange={(e) => setFilters({ ...filters, q: e.target.value })}
-              placeholder="筛选文件名 / 案情记录…"
+              placeholder="筛选文件名 / 案情记录，支持 *.pdf"
               className="flex-1 min-w-[140px] text-xs border border-slate-300 rounded px-2.5 py-1.5" />
             {hasFilter && (
               <button onClick={() => setFilters({ type: 'all', stage: 'all', q: '' })}
