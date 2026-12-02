@@ -28,6 +28,10 @@ backups/
 # OCR 编译产物（由 ocr.swift 编译生成）
 server/scripts/ocr
 
+# Python 缓存
+__pycache__/
+*.pyc
+
 # 系统与日志
 *.log
 .DS_Store

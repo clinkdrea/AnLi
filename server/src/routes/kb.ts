@@ -213,13 +213,17 @@ export default async function kbRoutes(app: FastifyInstance) {
     if (!canAccessCase(req, reply, cid)) return;
 
     const docId = Number((req.params as any).docId);
-    const engine = (req.body as any)?.engine;
+    const body = (req.body as any) || {};
+    const engine = body.engine;
     if (engine && !KB_OCR_ENGINES.includes(engine)) {
       return reply.status(400).send({ error: '不支持的解析引擎' });
     }
+    const prompt = typeof body.prompt === 'string'
+      ? body.prompt.trim().slice(0, 2000)
+      : undefined;
     try {
       const parse: ParseResult = await retryDocParse(cid, docId, req.user!.id, {
-        forceReparse: true, engine,
+        forceReparse: true, engine, prompt: prompt || undefined,
       });
       return { ok: true, parse };
     } catch (e: any) {

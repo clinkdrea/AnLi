@@ -67,7 +67,7 @@ export function isSupportedFile(fileName: string): boolean {
 }
 
 // 按标题把正文拆成章节；PDF 等按页传入时 page 有意义
-export const KB_OCR_ENGINES = ['rapidocr', 'docling', 'paddleocr', 'vision'];
+export const KB_OCR_ENGINES = ['rapidocr', 'docling', 'paddleocr', 'vision', 'qwen3-vl'];
 
 export function splitSections(text: string, page: number | null): KbSection[] {
   const normalized = String(text || '').replace(/\r\n?/g, '\n');
@@ -425,14 +425,22 @@ export async function getDocParseDetail(caseId: number, docId: number) {
     const truncated = text.length > TEXT_PREVIEW_LIMIT;
     if (truncated) text = text.slice(0, TEXT_PREVIEW_LIMIT);
 
+    const toolLabels: Record<string, string> = {
+      rapidocr: 'RapidOCR',
+      docling: 'Docling',
+      paddleocr: 'PaddleOCR',
+      vision: 'macOS Vision',
+      'qwen3-vl': 'Qwen3-VL',
+    };
     return {
-      tool: job.engine || 'OCR',
+      tool: toolLabels[job.engine] || job.engine || 'OCR',
       text, truncated,
       job: {
         id: job.id, status: job.status, engine: job.engine,
         totalPages: job.total_pages, donePages: job.done_pages, failedPages: job.failed_pages,
         error: job.error_msg, createdAt: job.created_at,
         startedAt: job.started_at, finishedAt: job.finished_at,
+        prompt: job.prompt || null,
       },
       pages: pages.slice(0, PAGE_PREVIEW_LIMIT).map((p) => ({
         page: p.page_num, status: p.status, error: p.error_msg,

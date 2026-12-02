@@ -189,13 +189,14 @@ export function initDb() {
       status TEXT NOT NULL DEFAULT 'pending'
         CHECK(status IN ('pending','processing','paused','done','failed','canceled')),
       engine TEXT NOT NULL DEFAULT 'rapidocr'
-        CHECK(engine IN ('rapidocr','docling','paddleocr','mineru','vision')),
+        CHECK(engine IN ('rapidocr','docling','paddleocr','mineru','vision','qwen3-vl')),
       ocr_format TEXT NOT NULL DEFAULT 'markdown'
         CHECK(ocr_format IN ('markdown','json','plain','docx')),
       result_dir TEXT,                         -- 结果存放目录（相对 DATA_DIR/ocr_results）
       merged_text TEXT,                        -- 合并后的完整文本（done 时写入）
       error_msg TEXT,
       progress_pid INTEGER,                    -- 当前运行的子进程 PID（暂停/取消时 kill）
+      prompt TEXT,                             -- 视觉模型解析时的用户补充说明
       created_by INTEGER REFERENCES users(id),
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       started_at TEXT,
@@ -363,6 +364,64 @@ export function initDb() {
     if (!colSet.has('output_dir')) db.exec('ALTER TABLE ocr_jobs ADD COLUMN output_dir TEXT');
     if (!colSet.has('current_hint')) db.exec('ALTER TABLE ocr_jobs ADD COLUMN current_hint TEXT');
     if (!colSet.has('compress_preset')) db.exec('ALTER TABLE ocr_jobs ADD COLUMN compress_preset TEXT');
+    if (!colSet.has('prompt')) db.exec('ALTER TABLE ocr_jobs ADD COLUMN prompt TEXT');
+  }
+
+  // 老库迁移：ocr_jobs.engine 增加 qwen3-vl（CHECK 变更需重建表）
+  {
+    const sql = ((db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='ocr_jobs'").get() as any)?.sql || '') as string;
+    if (sql && !sql.includes("'qwen3-vl'")) {
+      db.exec(`
+        PRAGMA foreign_keys=OFF;
+        BEGIN;
+        CREATE TABLE ocr_jobs_new (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          case_id INTEGER REFERENCES cases(id) ON DELETE SET NULL,
+          file_id INTEGER REFERENCES file_records(id) ON DELETE SET NULL,
+          file_path TEXT NOT NULL,
+          file_name TEXT NOT NULL,
+          file_size INTEGER,
+          total_pages INTEGER NOT NULL DEFAULT 0,
+          done_pages INTEGER NOT NULL DEFAULT 0,
+          failed_pages INTEGER NOT NULL DEFAULT 0,
+          status TEXT NOT NULL DEFAULT 'pending'
+            CHECK(status IN ('pending','processing','paused','done','failed','canceled')),
+          engine TEXT NOT NULL DEFAULT 'rapidocr'
+            CHECK(engine IN ('rapidocr','docling','paddleocr','mineru','vision','qwen3-vl')),
+          ocr_format TEXT NOT NULL DEFAULT 'markdown'
+            CHECK(ocr_format IN ('markdown','json','plain','docx')),
+          result_dir TEXT,
+          merged_text TEXT,
+          error_msg TEXT,
+          progress_pid INTEGER,
+          prompt TEXT,
+          created_by INTEGER REFERENCES users(id),
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          started_at TEXT,
+          finished_at TEXT,
+          output_dir TEXT,
+          current_hint TEXT,
+          compress_preset TEXT
+        );
+        INSERT INTO ocr_jobs_new (
+          id, case_id, file_id, file_path, file_name, file_size, total_pages,
+          done_pages, failed_pages, status, engine, ocr_format, result_dir,
+          merged_text, error_msg, progress_pid, prompt, created_by, created_at,
+          started_at, finished_at, output_dir, current_hint, compress_preset
+        )
+        SELECT
+          id, case_id, file_id, file_path, file_name, file_size, total_pages,
+          done_pages, failed_pages, status, engine, ocr_format, result_dir,
+          merged_text, error_msg, progress_pid, prompt, created_by, created_at,
+          started_at, finished_at, output_dir, current_hint, compress_preset
+        FROM ocr_jobs;
+        DROP TABLE ocr_jobs;
+        ALTER TABLE ocr_jobs_new RENAME TO ocr_jobs;
+        COMMIT;
+        PRAGMA foreign_keys=ON;
+      `);
+      console.log('[DB] ocr_jobs.engine 已支持 qwen3-vl');
+    }
   }
 
   // 老库迁移：file_ocr_text 的 ocr_status 增加 'skipped'（用于跳过不自动 OCR 的历史文件，CHECK 变更需重建表）

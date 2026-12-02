@@ -79,7 +79,9 @@ function latestJob(fileId: number): any {
   ).get(fileId);
 }
 
-async function createOcrJob(file: any, absPath: string, userId?: number, engineOverride?: string): Promise<number> {
+async function createOcrJob(
+  file: any, absPath: string, userId?: number, engineOverride?: string, prompt?: string,
+): Promise<number> {
   const ext = path.extname(file.file_name || '').toLowerCase();
   const totalPages = ext === '.pdf' ? await countPdfPages(absPath) : 1;
   const engine = engineOverride && VALID_ENGINES.has(engineOverride)
@@ -88,11 +90,11 @@ async function createOcrJob(file: any, absPath: string, userId?: number, engineO
 
   const info = db.prepare(
     `INSERT INTO ocr_jobs
-       (case_id, file_id, file_path, file_name, file_size, total_pages, engine, ocr_format, compress_preset, created_by)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 'markdown', NULL, ?)`
+       (case_id, file_id, file_path, file_name, file_size, total_pages, engine, ocr_format, compress_preset, prompt, created_by)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'markdown', NULL, ?, ?)`
   ).run(
     file.case_id, file.id, absPath, file.file_name, file.size || fs.statSync(absPath).size,
-    totalPages, engine, userId ?? null,
+    totalPages, engine, prompt || null, userId ?? null,
   );
   return Number(info.lastInsertRowid);
 }
@@ -100,7 +102,7 @@ async function createOcrJob(file: any, absPath: string, userId?: number, engineO
 // 判断单个文件如何进入知识库，必要时自动创建并启动 OCR 任务
 export async function ensureFileParse(
   fileId: number,
-  opts: { userId?: number; retryFailed?: boolean; newJobBudget?: number; forceReparse?: boolean; engine?: string } = {},
+  opts: { userId?: number; retryFailed?: boolean; newJobBudget?: number; forceReparse?: boolean; engine?: string; prompt?: string } = {},
 ): Promise<ParseResult> {
   const file = db.prepare(
     `SELECT fr.*, c.folder_path FROM file_records fr
@@ -148,7 +150,7 @@ export async function ensureFileParse(
     return { state: 'deferred', message: '超过单次解析上限，请再次点击一键入库分批处理' };
   }
 
-  const jobId = await createOcrJob(file, absPath, opts.userId, opts.engine);
+  const jobId = await createOcrJob(file, absPath, opts.userId, opts.engine, opts.prompt);
   startJob(jobId).catch(() => {});
   return { state: 'queued', jobId, created: true };
 }
@@ -286,7 +288,7 @@ export async function retryDocParse(
   caseId: number,
   docId: number,
   userId?: number,
-  opts: { forceReparse?: boolean; engine?: string } = {},
+  opts: { forceReparse?: boolean; engine?: string; prompt?: string } = {},
 ): Promise<ParseResult> {
   const doc = db.prepare('SELECT * FROM kb_docs WHERE id = ? AND case_id = ?').get(docId, caseId) as any;
   if (!doc) throw new Error('文档不存在');
@@ -315,7 +317,7 @@ export async function retryDocParse(
   }
 
   const r = await ensureFileParse(Number(doc.source_id), {
-    userId, retryFailed: true, forceReparse: opts.forceReparse, engine: opts.engine,
+    userId, retryFailed: true, forceReparse: opts.forceReparse, engine: opts.engine, prompt: opts.prompt,
   });
   applyParseState(caseId, Number(doc.source_id), r);
   return r;

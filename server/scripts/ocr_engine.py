@@ -6,7 +6,8 @@
   python3 ocr_engine.py <input_file> [options]
 
 通用选项:
-  --engine rapidocr|docling|vision    引擎选择（默认 rapidocr）
+  --engine rapidocr|docling|paddleocr|vision|qwen3-vl
+                                      引擎选择（默认 rapidocr）
   --start-page N                      从第 N 页开始（默认 1，断点续做时传已完成+1）
   --end-page N                        处理到第 N 页（默认 PDF 全部 / 图片固定 1）
   --format markdown|json|plain        输出格式（默认 markdown）
@@ -21,7 +22,7 @@
   {"type": "fatal", "error": "..."}
 """
 
-import sys, os, json, time, argparse, tempfile, signal, traceback
+import sys, os, json, time, argparse, tempfile, signal, traceback, re, base64
 
 # ========== 公共工具 ==========
 
@@ -204,6 +205,135 @@ def run_vision(file_path: str, start_page: int, end_page: int, fmt: str, out_dir
         except Exception as e:
             failed = 1
             emit({"type": "page_error", "page": 1, "error": str(e)})
+
+    emit({"type": "done", "pages_done": done, "pages_failed": failed})
+
+# ========== 引擎: Qwen3-VL（Ollama 多模态，适合聊天截图与复杂版面） ==========
+
+QWEN_VL_PROMPT = """你是法律案卷的 OCR 与文档理解助手。请先判断页面属于哪类文档，再按最适合的方式输出。
+
+第一行固定输出：`文档类型：<类型>`，然后空一行再输出正文。
+
+类型与格式：
+1. 聊天对话（微信、QQ、短信等）：按消息逐条输出，每条一行：
+   `[时间] 发送人：内容`
+   没有时间或发送人时省略对应部分；保留转账、语音、图片、文件、撤回、系统提示等，用 `[转账]`、`[语音]`、`[图片]`、`[文件]`、`[系统]` 标注。
+2. 身份证、护照、驾驶证、营业执照、工作证等证件：用 Markdown 列表输出可见字段，如姓名、性别、民族、出生日期、住址、证件号码、签发机关、有效期；号码保持原样，缺失字段不补充。
+3. 合同、法律文书、公文：保留标题、条款编号、签署信息，按阅读顺序输出，不要改写。
+4. 表格、账单、转账记录、快递单：用 Markdown 表格还原；无法还原时按行列逐条输出。
+5. 普通文字、截图、照片：按阅读顺序输出可见文字。
+6. 没有可识别文字：用一段话简要描述画面，并以 `[图片描述]` 开头。
+
+通用要求：
+- 不要总结、不要编造、不要补充图片中没有的内容。
+- 手写内容在对应文字前标注 `[手写]`；印章标注 `[印章]`。
+- 只输出识别或整理结果，不要输出解释、前言或代码块围栏。"""
+
+USER_PROMPT = ""
+
+
+def _qwen_vl_generate(image_bytes: bytes, model: str, prompt: str, timeout: int = 600) -> str:
+    """调用 Ollama 多模态接口，返回单页整理后的文本"""
+    import urllib.request
+    import urllib.error
+
+    base = os.environ.get('OLLAMA_URL', 'http://127.0.0.1:11434').rstrip('/')
+    img64 = base64.b64encode(image_bytes).decode('ascii')
+
+    text = ''
+    done_reason = None
+    last_err = ''
+    # 小模型偶尔会把输出预算全部花在思考上、正文为空；重试一次通常即可恢复
+    for attempt in range(2):
+        payload = {
+            'model': model,
+            'messages': [{
+                'role': 'user',
+                'content': prompt + ('\n\n请直接输出解析结果，不要输出思考过程。' if attempt else ''),
+                'images': [img64],
+            }],
+            'stream': False,
+            'think': False,
+            'options': {
+                'temperature': 0.1,
+                'num_predict': 8192,
+                'num_ctx': 16384,
+            },
+        }
+        req = urllib.request.Request(
+            f'{base}/api/chat',
+            data=json.dumps(payload).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+            method='POST',
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = json.loads(resp.read().decode('utf-8'))
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode('utf-8', 'ignore')[:500]
+            last_err = f'Ollama 返回 {e.code}：{detail}'
+            continue
+        except Exception as e:
+            raise RuntimeError(f'无法连接 Ollama（{base}）：{e}')
+
+        msg = body.get('message') or {}
+        text = str(msg.get('content') or body.get('response') or '').strip()
+        done_reason = body.get('done_reason')
+        if text:
+            break
+        last_err = '模型只返回了思考过程，未返回解析结果，请重试'
+
+    if not text:
+        raise RuntimeError(last_err)
+    if done_reason == 'length':
+        text += '\n\n[解析结果可能因长度限制被截断]'
+    # 去掉模型偶尔附加的代码块围栏，保留内部 Markdown
+    text = re.sub(r'^```(?:markdown|md)?\s*\n?', '', text, flags=re.IGNORECASE)
+    text = re.sub(r'\n?```\s*$', '', text)
+    return text.strip()
+
+
+def run_qwen_vl(file_path: str, start_page: int, end_page: int, fmt: str, out_dir: str, pause: PauseToken):
+    """用 Ollama 上的 Qwen3-VL 逐页识别，适合聊天截图、复杂版面和图片说明"""
+    model = os.environ.get('QWEN_VL_MODEL', 'qwen3-vl:4b')
+    is_pdf = file_path.lower().endswith('.pdf')
+    total = get_pdf_pages(file_path) if is_pdf else 1
+
+    page_range = range(max(1, start_page), min(end_page or total, total) + 1)
+    done = failed = 0
+
+    prompt = QWEN_VL_PROMPT
+    if USER_PROMPT.strip():
+        prompt += (
+            "\n\n用户补充说明（仅用于帮助判断文档类型，不得作为编造依据）：\n"
+            + USER_PROMPT.strip()
+        )
+    prompt += "\n\n/no_think"
+
+    emit({"type": "info", "msg": f"Qwen3-VL 启动，模型={model}，共 {total} 页，处理 {len(list(page_range))} 页"})
+
+    for p in page_range:
+        pause.check()
+        emit({"type": "progress", "page": p, "total": total, "status": "processing"})
+        try:
+            if is_pdf:
+                img_bytes = pdf_page_to_image(file_path, p, dpi=200)
+            else:
+                with open(file_path, 'rb') as f:
+                    img_bytes = f.read()
+
+            text = _qwen_vl_generate(img_bytes, model, prompt)
+
+            page_path = os.path.join(out_dir, f'page_{p:05d}.txt')
+            os.makedirs(out_dir, exist_ok=True)
+            with open(page_path, 'w', encoding='utf-8') as f:
+                f.write(text)
+
+            emit({"type": "page_text", "page": p, "text": text, "path": page_path})
+            done += 1
+        except Exception as e:
+            failed += 1
+            emit({"type": "page_error", "page": p, "error": str(e)})
 
     emit({"type": "done", "pages_done": done, "pages_failed": failed})
 
@@ -992,11 +1122,12 @@ def postprocess(fmt: str, out_dir: str, source_file: str):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('input', help='输入文件路径（PDF 或图片）')
-    ap.add_argument('--engine', default='rapidocr', choices=['rapidocr', 'docling', 'paddleocr', 'mineru', 'vision'])
+    ap.add_argument('--engine', default='rapidocr', choices=['rapidocr', 'docling', 'paddleocr', 'mineru', 'vision', 'qwen3-vl'])
     ap.add_argument('--start-page', type=int, default=1)
     ap.add_argument('--end-page', type=int, default=0, help='0 表示到最后一页')
     ap.add_argument('--format', default='markdown', choices=['markdown', 'json', 'plain', 'docx'])
     ap.add_argument('--output-dir', default='')
+    ap.add_argument('--prompt', default='', help='视觉模型的用户补充说明（例如：微信聊天记录、身份证正面）')
     args = ap.parse_args()
 
     if not os.path.exists(args.input):
@@ -1007,6 +1138,8 @@ def main():
     if not args.output_dir:
         args.output_dir = tempfile.mkdtemp(prefix='anli-ocr-')
 
+    global USER_PROMPT
+    USER_PROMPT = args.prompt or ''
     pause = PauseToken()
 
     emit({"type": "info", "msg": f"引擎={args.engine} 文件={args.input} 页={args.start_page}-{args.end_page or 'end'} 格式={args.format}"})
@@ -1017,6 +1150,7 @@ def main():
             'vision': run_vision,
             'docling': run_docling,
             'paddleocr': run_paddleocr,
+            'qwen3-vl': run_qwen_vl,
             # 'mineru': run_mineru,  # 暂时下线：MinerU Cloud API 近期波动较大，待稳定后恢复
         }
         if args.engine == 'mineru':

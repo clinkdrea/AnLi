@@ -52,7 +52,8 @@ const ENGINE_LABELS: Record<string, string> = {
   rapidocr: 'RapidOCR（默认，速度快）',
   docling: 'Docling（版面/表格更好）',
   paddleocr: 'PaddleOCR',
-  vision: '视觉模型',
+  vision: 'macOS Vision',
+  'qwen3-vl': 'Qwen3-VL（聊天/复杂版面）',
 };
 
 const RECENT_LIMIT = 300;
@@ -110,6 +111,7 @@ export default function KnowledgeTab({ caseId }: { caseId: string }) {
   const [detailError, setDetailError] = useState('');
   const [detailTab, setDetailTab] = useState<'text' | 'pages'>('text');
   const [reparseEngine, setReparseEngine] = useState('rapidocr');
+  const [reparsePrompt, setReparsePrompt] = useState('');
   const [reparsing, setReparsing] = useState(false);
 
   const load = async () => {
@@ -188,6 +190,7 @@ export default function KnowledgeTab({ caseId }: { caseId: string }) {
       const r = await api(`/cases/${caseId}/kb/docs/${d.id}/parse-result`);
       setDetail(r);
       setReparseEngine(r.engines?.includes(r.currentEngine) ? r.currentEngine : 'rapidocr');
+      setReparsePrompt(r.job?.prompt || '');
     } catch (e: any) {
       setDetailError(e.message || '加载解析结果失败');
     } finally {
@@ -203,7 +206,10 @@ export default function KnowledgeTab({ caseId }: { caseId: string }) {
     try {
       await api(`/cases/${caseId}/kb/docs/${detailDoc.id}/reparse`, {
         method: 'POST',
-        body: JSON.stringify({ engine: reparseEngine }),
+        body: JSON.stringify({
+          engine: reparseEngine,
+          prompt: reparseEngine === 'qwen3-vl' ? reparsePrompt.trim() : undefined,
+        }),
       });
       setNotice(`已提交重新解析：${detailDoc.title}（${label}）`);
       setDetailDoc(null);
@@ -546,6 +552,16 @@ export default function KnowledgeTab({ caseId }: { caseId: string }) {
                     ? '当前任务正在解析，完成或停止后才能重新解析'
                     : '会清空旧索引，重新 OCR 并自动重建'}
                 </span>
+                {reparseEngine === 'qwen3-vl' && (
+                  <textarea
+                    value={reparsePrompt}
+                    onChange={(e) => setReparsePrompt(e.target.value)}
+                    rows={2}
+                    maxLength={2000}
+                    placeholder="可选：告诉 AI 这份文档大概是什么，例如「这是微信聊天记录，请保留时间、发送人和转账信息」「这是身份证正面」…"
+                    className="w-full mt-1 text-xs border border-slate-300 rounded px-2 py-1.5 bg-white resize-y"
+                  />
+                )}
               </div>
             )}
 

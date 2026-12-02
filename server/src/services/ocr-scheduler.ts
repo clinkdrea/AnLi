@@ -221,6 +221,7 @@ async function runJob(jobId: number): Promise<void> {
     '--format', job.ocr_format || 'markdown',
     '--output-dir', outDir,
   ];
+  if (job.prompt) args.push('--prompt', String(job.prompt));
 
   return new Promise<void>((resolve, reject) => {
 
