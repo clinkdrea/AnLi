@@ -57,6 +57,11 @@ export function enableKbForCase(caseId: number) {
   db.prepare('UPDATE cases SET kb_enabled = 1 WHERE id = ?').run(caseId);
 }
 
+export function isKbPaused(caseId: number): boolean {
+  const row = db.prepare('SELECT kb_paused FROM cases WHERE id = ?').get(caseId) as any;
+  return !!row?.kb_paused;
+}
+
 export function isSupportedFile(fileName: string): boolean {
   return SUPPORTED_EXTS.has(path.extname(fileName).toLowerCase());
 }
@@ -346,10 +351,94 @@ async function processDoc(docId: number) {
   }
 }
 
+// ---------------- 解析结果查看 ----------------
+
+const TEXT_PREVIEW_LIMIT = 200_000;
+const PAGE_PREVIEW_LIMIT = 500;
+
+function toolLabelForFile(fileName: string): string {
+  const ext = path.extname(fileName || '').toLowerCase();
+  if (ext === '.docx') return 'docx 抽取（textutil / python-docx）';
+  if (ext === '.pdf') return 'PDF 文字层（PyMuPDF / pdftotext）';
+  if (TEXT_EXTS.has(ext)) return '纯文本读取';
+  return '文件文本抽取';
+}
+
+// 供前端查看解析结果：文本、使用的解析工具、OCR 分页日志
+export async function getDocParseDetail(caseId: number, docId: number) {
+  const doc = db.prepare('SELECT * FROM kb_docs WHERE id = ? AND case_id = ?').get(docId, caseId) as any;
+  if (!doc) return null;
+
+  if (doc.source_type !== 'file') {
+    return {
+      tool: doc.source_type === 'note' ? '案情记录' : '手动文本',
+      text: doc.raw_text || '', truncated: false,
+      job: null, pages: [], pagesTruncated: false,
+    };
+  }
+
+  const fileId = Number(doc.source_id);
+  const file = db.prepare('SELECT file_name FROM file_records WHERE id = ?').get(fileId) as any;
+  // 已就绪文档优先展示成功任务；失败的文档展示最近一次尝试，便于定位问题
+  const doneJob = doc.status === 'ready'
+    ? db.prepare(
+      "SELECT * FROM ocr_jobs WHERE file_id = ? AND status = 'done' AND merged_text IS NOT NULL ORDER BY id DESC LIMIT 1"
+    ).get(fileId)
+    : null;
+  const job = (doneJob
+    || (doc.parse_job_id
+      ? db.prepare('SELECT * FROM ocr_jobs WHERE id = ?').get(doc.parse_job_id)
+      : db.prepare('SELECT * FROM ocr_jobs WHERE file_id = ? ORDER BY id DESC LIMIT 1').get(fileId))) as any;
+
+  if (job) {
+    const pages = db.prepare(
+      'SELECT page_num, status, text, error_msg FROM ocr_pages WHERE job_id = ? ORDER BY page_num'
+    ).all(job.id) as any[];
+    let text = job.merged_text
+      || pages.map((p) => p.text).filter(Boolean).join('\n\n')
+      || '';
+    const truncated = text.length > TEXT_PREVIEW_LIMIT;
+    if (truncated) text = text.slice(0, TEXT_PREVIEW_LIMIT);
+
+    return {
+      tool: job.engine || 'OCR',
+      text, truncated,
+      job: {
+        id: job.id, status: job.status, engine: job.engine,
+        totalPages: job.total_pages, donePages: job.done_pages, failedPages: job.failed_pages,
+        error: job.error_msg, createdAt: job.created_at,
+        startedAt: job.started_at, finishedAt: job.finished_at,
+      },
+      pages: pages.slice(0, PAGE_PREVIEW_LIMIT).map((p) => ({
+        page: p.page_num, status: p.status, error: p.error_msg,
+        preview: String(p.text || '').slice(0, 300),
+      })),
+      pagesTruncated: pages.length > PAGE_PREVIEW_LIMIT,
+    };
+  }
+
+  try {
+    const src = await loadFileSource(doc.source_id, doc.title);
+    let text = src.sections.map((s) => s.text).join('\n\n');
+    const truncated = text.length > TEXT_PREVIEW_LIMIT;
+    if (truncated) text = text.slice(0, TEXT_PREVIEW_LIMIT);
+    return {
+      tool: toolLabelForFile(file?.file_name || doc.title),
+      text, truncated, job: null, pages: [], pagesTruncated: false,
+    };
+  } catch (e: any) {
+    return {
+      tool: toolLabelForFile(file?.file_name || doc.title),
+      text: '', truncated: false, error: e?.message || '无法读取解析文本',
+      job: null, pages: [], pagesTruncated: false,
+    };
+  }
+}
+
 // ---------------- 入队 / 清理 ----------------
 
 export function enqueueFileIndex(caseId: number, fileId: number, opts: { force?: boolean } = {}) {
-  if (!opts.force && !isKbEnabledForCase(caseId)) return;
+  if (!opts.force && (!isKbEnabledForCase(caseId) || isKbPaused(caseId))) return;
   const file = db.prepare('SELECT file_name FROM file_records WHERE id = ?').get(fileId) as any;
   if (!file) return;
   if (!isSupportedFile(file.file_name)) return;
@@ -409,8 +498,10 @@ export async function runKbQueue() {
     const batch = Math.max(1, Math.min(config.KB_INDEX_BATCH, 50));
     for (let i = 0; i < batch; i++) {
       const next = db.prepare(
-        `SELECT id FROM kb_docs WHERE status IN ('pending','stale')
-         ORDER BY updated_at DESC LIMIT 1`
+        `SELECT d.id FROM kb_docs d
+         JOIN cases c ON c.id = d.case_id
+         WHERE d.status IN ('pending','stale') AND c.kb_paused = 0
+         ORDER BY d.updated_at DESC LIMIT 1`
       ).get() as any;
       if (!next) break;
       await processDoc(next.id);

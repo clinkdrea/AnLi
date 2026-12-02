@@ -5,9 +5,9 @@ import { isCaseMember } from '../plugins/auth.js';
 import { logAudit } from '../services/audit.js';
 import { getEmbeddingStatus } from '../services/embeddings.js';
 import { retrieve } from '../services/kb.js';
-import { createManualDoc } from '../services/kb-ingest.js';
+import { getDocParseDetail } from '../services/kb-ingest.js';
 import {
-  syncCaseForIngest, retryDocParse, cancelCaseParse, type ParseResult,
+  retryDocParse, ensureCaseAutoIngest, pauseCaseKb, resumeCaseKb, type ParseResult,
 } from '../services/kb-pipeline.js';
 
 function canAccessCase(req: FastifyRequest, reply: FastifyReply, caseId: number): boolean {
@@ -53,6 +53,9 @@ export default async function kbRoutes(app: FastifyInstance) {
     const cid = Number((req.params as any).id);
     if (!canAccessCase(req, reply, cid)) return;
 
+    // 进入知识库即自动加载本案文书资料
+    ensureCaseAutoIngest(cid, req.user!.id);
+
     const rows = db.prepare(
       `SELECT d.id, d.source_type, d.source_id, d.title, d.status, d.error,
               d.chunk_count, d.model, d.dim, d.created_at, d.updated_at, d.parse_job_id,
@@ -61,6 +64,7 @@ export default async function kbRoutes(app: FastifyInstance) {
               ELSE NULL END AS file_name,
               j.status AS parse_job_status,
               j.error_msg AS parse_error,
+              j.engine AS parse_engine,
               j.total_pages AS parse_total_pages,
               (SELECT COUNT(*) FROM ocr_pages p
                 WHERE p.job_id = d.parse_job_id AND p.status = 'done') AS parse_done_pages,
@@ -86,7 +90,7 @@ export default async function kbRoutes(app: FastifyInstance) {
     const stats: Record<string, number> = {};
     for (const r of statRows) stats[r.status] = Number(r.count);
     const totalChunks = (db.prepare('SELECT COUNT(*) AS c FROM kb_chunks WHERE case_id = ?').get(cid) as any)?.c || 0;
-    const caseRow = db.prepare('SELECT kb_enabled FROM cases WHERE id = ?').get(cid) as any;
+    const caseRow = db.prepare('SELECT kb_enabled, kb_paused FROM cases WHERE id = ?').get(cid) as any;
 
     return {
       docs: allDocs.slice(0, limit),
@@ -95,34 +99,8 @@ export default async function kbRoutes(app: FastifyInstance) {
       stats,
       totalChunks: Number(totalChunks),
       enabled: !!caseRow?.kb_enabled,
+      paused: !!caseRow?.kb_paused,
     };
-  });
-
-  // 手动新增文本型资料
-  app.post('/api/cases/:id/kb/docs', async (req, reply) => {
-    const cid = Number((req.params as any).id);
-    if (!canAccessCase(req, reply, cid)) return;
-
-    const { title, content } = req.body as { title?: string; content?: string };
-    if (!title?.trim()) return reply.status(400).send({ error: '标题必填' });
-    if (!content?.trim()) return reply.status(400).send({ error: '内容不能为空' });
-
-    const id = createManualDoc(cid, title.trim(), content.trim());
-    logAudit(req.user!.id, 'kb_manual_create', 'kb_doc', id, `case=${cid}`);
-    return reply.status(201).send({ id });
-  });
-
-  // 一键入库：发现案件文件/案情记录，自动解析需要 OCR 的文件，再索引
-  app.post('/api/cases/:id/kb/reindex', async (req, reply) => {
-    const cid = Number((req.params as any).id);
-    if (!canAccessCase(req, reply, cid)) return;
-
-    const r = await syncCaseForIngest(cid, req.user!.id);
-    logAudit(
-      req.user!.id, 'kb_ingest', 'case', cid,
-      `files=${r.files}, notes=${r.notes}, parseQueued=${r.parseQueued}, parseRunning=${r.parseRunning}, parseFailed=${r.parseFailed}`,
-    );
-    return { ok: true, ...r };
   });
 
   // 检索测试：返回命中的切片与分数，便于律师核对索引质量
@@ -140,14 +118,35 @@ export default async function kbRoutes(app: FastifyInstance) {
     }
   });
 
-  // 停止本案排队/进行中的解析任务
-  app.post('/api/cases/:id/kb/cancel-parse', async (req, reply) => {
+  // 暂停：停止自动解析与索引，已排队的解析任务取消
+  app.post('/api/cases/:id/kb/pause', async (req, reply) => {
     const cid = Number((req.params as any).id);
     if (!canAccessCase(req, reply, cid)) return;
 
-    const r = cancelCaseParse(cid);
-    logAudit(req.user!.id, 'kb_cancel_parse', 'case', cid, `cancelled=${r.cancelled}`);
-    return { ok: true, ...r };
+    const r = pauseCaseKb(cid);
+    logAudit(req.user!.id, 'kb_pause', 'case', cid, `cancelled=${r.cancelled}`);
+    return { ok: true, paused: true, ...r };
+  });
+
+  // 开始/继续：自动加载所有文书资料
+  app.post('/api/cases/:id/kb/resume', async (req, reply) => {
+    const cid = Number((req.params as any).id);
+    if (!canAccessCase(req, reply, cid)) return;
+
+    resumeCaseKb(cid, req.user!.id);
+    logAudit(req.user!.id, 'kb_resume', 'case', cid, '');
+    return { ok: true, paused: false };
+  });
+
+  // 查看解析结果与使用的解析工具
+  app.get('/api/cases/:id/kb/docs/:docId/parse-result', async (req, reply) => {
+    const cid = Number((req.params as any).id);
+    if (!canAccessCase(req, reply, cid)) return;
+
+    const docId = Number((req.params as any).docId);
+    const detail = await getDocParseDetail(cid, docId);
+    if (!detail) return reply.status(404).send({ error: '文档不存在' });
+    return detail;
   });
 
   // 单文档重试：解析失败会重新创建 OCR 任务；解析完成则重新索引
@@ -164,15 +163,4 @@ export default async function kbRoutes(app: FastifyInstance) {
     }
   });
 
-  // 删除文档（切片随外键级联删除）
-  app.delete('/api/cases/:id/kb/docs/:docId', async (req, reply) => {
-    const cid = Number((req.params as any).id);
-    if (!canAccessCase(req, reply, cid)) return;
-
-    const docId = Number((req.params as any).docId);
-    const info = db.prepare('DELETE FROM kb_docs WHERE id = ? AND case_id = ?').run(docId, cid);
-    if (!info.changes) return reply.status(404).send({ error: '文档不存在' });
-    logAudit(req.user!.id, 'kb_doc_delete', 'kb_doc', docId, `case=${cid}`);
-    return { ok: true };
-  });
 }

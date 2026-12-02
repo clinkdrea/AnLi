@@ -8,7 +8,7 @@ import { config } from '../config.js';
 import { caseDir } from './settings.js';
 import { startJob, cancelJobs } from './ocr-scheduler.js';
 import {
-  enqueueFileIndex, enqueueNoteIndex, isSupportedFile, enableKbForCase,
+  enqueueFileIndex, isSupportedFile, enableKbForCase,
 } from './kb-ingest.js';
 
 export type ParseState = 'text' | 'ocr_done' | 'queued' | 'running' | 'failed' | 'deferred';
@@ -195,7 +195,6 @@ function applyParseState(caseId: number, fileId: number, r: ParseResult) {
 
 export interface IngestStats {
   files: number;
-  notes: number;
   parseQueued: number;
   parseRunning: number;
   parseFailed: number;
@@ -207,29 +206,35 @@ export interface IngestStats {
 
 // 一键入库：发现案件文件与案情记录，自动解析需要 OCR 的文件，再交给索引 worker
 export async function syncCaseForIngest(caseId: number, userId?: number): Promise<IngestStats> {
-  // 用户点击「一键入库」即启用该案件知识库，之后新文件/OCR 结果会自动同步
+  const maxAutoParse = Math.max(1, config.KB_MAX_AUTO_PARSE);
+  const caseRow = db.prepare('SELECT kb_paused FROM cases WHERE id = ?').get(caseId) as any;
+  if (caseRow?.kb_paused) {
+    return {
+      files: 0, parseQueued: 0, parseRunning: 0, parseFailed: 0,
+      parseDeferred: 0, textReady: 0, backlog: 0, maxAutoParse,
+    };
+  }
+
+  // 进入知识库即启用；之后新文件/OCR 结果自动同步
   enableKbForCase(caseId);
 
-  // 清理已删除来源留下的孤儿文档
+  // 清理已删除来源留下的孤儿文档；知识库只保留文书资料
   db.prepare(
     `DELETE FROM kb_docs
      WHERE case_id = ? AND source_type = 'file'
        AND NOT EXISTS (SELECT 1 FROM file_records f WHERE f.id = CAST(kb_docs.source_id AS INTEGER))`
   ).run(caseId);
   db.prepare(
-    `DELETE FROM kb_docs
-     WHERE case_id = ? AND source_type = 'note'
-       AND NOT EXISTS (SELECT 1 FROM case_notes n WHERE n.id = CAST(kb_docs.source_id AS INTEGER))`
+    "DELETE FROM kb_docs WHERE case_id = ? AND source_type IN ('note','manual')"
   ).run(caseId);
 
-  const maxAutoParse = Math.max(1, config.KB_MAX_AUTO_PARSE);
   const backlog = (db.prepare(
     "SELECT COUNT(*) AS c FROM ocr_jobs WHERE case_id = ? AND status IN ('pending','processing','paused')"
   ).get(caseId) as any)?.c || 0;
   let budget = Math.max(0, maxAutoParse - Number(backlog));
 
   const stats: IngestStats = {
-    files: 0, notes: 0, parseQueued: 0, parseRunning: 0, parseFailed: 0,
+    files: 0, parseQueued: 0, parseRunning: 0, parseFailed: 0,
     parseDeferred: 0, textReady: 0, backlog: Number(backlog), maxAutoParse,
   };
 
@@ -261,17 +266,6 @@ export async function syncCaseForIngest(caseId: number, userId?: number): Promis
     }
   }
 
-  const notes = db.prepare('SELECT id FROM case_notes WHERE case_id = ?').all(caseId) as any[];
-  for (const n of notes) enqueueNoteIndex(caseId, n.id, { force: true });
-  stats.notes = notes.length;
-
-  // 手动文档统一重新索引
-  db.prepare(
-    `UPDATE kb_docs
-     SET status = 'pending', content_hash = '', error = NULL, updated_at = datetime('now')
-     WHERE case_id = ? AND source_type = 'manual'`
-  ).run(caseId);
-
   return stats;
 }
 
@@ -292,10 +286,12 @@ export async function retryDocParse(caseId: number, docId: number, userId?: numb
   return r;
 }
 
-// 停止本案排队/进行中的解析任务，清空解析队列，文档回到待解析状态
+// 只停止知识库自动创建的解析任务，不影响 OCR 中心里手动创建的任务
 export function cancelCaseParse(caseId: number): { cancelled: number } {
   const jobs = db.prepare(
-    "SELECT id FROM ocr_jobs WHERE case_id = ? AND status IN ('pending','processing','paused')"
+    `SELECT j.id FROM ocr_jobs j
+     JOIN kb_docs d ON d.parse_job_id = j.id
+     WHERE d.case_id = ? AND j.status IN ('pending','processing','paused')`
   ).all(caseId) as any[];
   const ids = jobs.map((j) => Number(j.id));
   if (!ids.length) return { cancelled: 0 };
@@ -304,9 +300,45 @@ export function cancelCaseParse(caseId: number): { cancelled: number } {
   const placeholders = ids.map(() => '?').join(',');
   db.prepare(
     `UPDATE kb_docs
-     SET status = 'skipped', parse_job_id = NULL, error = '已停止解析，可重新一键入库', updated_at = datetime('now')
+     SET status = 'skipped', parse_job_id = NULL, error = '已暂停解析，点击开始继续', updated_at = datetime('now')
      WHERE case_id = ? AND parse_job_id IN (${placeholders})`
   ).run(caseId, ...ids);
 
   return { cancelled: ids.length };
+}
+
+const autoSyncRunning = new Set<number>();
+
+// 打开知识库时自动加载：启用案件、补齐尚未进入知识库的文书资料
+export function ensureCaseAutoIngest(caseId: number, userId?: number) {
+  const row = db.prepare('SELECT kb_enabled, kb_paused FROM cases WHERE id = ?').get(caseId) as any;
+  if (!row || row.kb_paused) return;
+
+  const missing = (db.prepare(
+    `SELECT COUNT(*) AS c FROM file_records f
+     WHERE f.case_id = ?
+       AND NOT EXISTS (
+         SELECT 1 FROM kb_docs d
+         WHERE d.case_id = ? AND d.source_type = 'file' AND d.source_id = CAST(f.id AS TEXT)
+       )`
+  ).get(caseId, caseId) as any)?.c || 0;
+
+  if (!row.kb_enabled) enableKbForCase(caseId);
+  if (!row.kb_enabled || Number(missing) > 0) {
+    if (autoSyncRunning.has(caseId)) return;
+    autoSyncRunning.add(caseId);
+    syncCaseForIngest(caseId, userId)
+      .catch(() => {})
+      .finally(() => autoSyncRunning.delete(caseId));
+  }
+}
+
+export function pauseCaseKb(caseId: number): { cancelled: number } {
+  db.prepare('UPDATE cases SET kb_paused = 1 WHERE id = ?').run(caseId);
+  return cancelCaseParse(caseId);
+}
+
+export function resumeCaseKb(caseId: number, userId?: number) {
+  db.prepare('UPDATE cases SET kb_paused = 0, kb_enabled = 1 WHERE id = ?').run(caseId);
+  setImmediate(() => { syncCaseForIngest(caseId, userId).catch(() => {}); });
 }

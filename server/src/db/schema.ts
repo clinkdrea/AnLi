@@ -40,6 +40,7 @@ export function initDb() {
       status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','closed','archived')),
       folder_path TEXT NOT NULL,
       kb_enabled INTEGER NOT NULL DEFAULT 0,
+      kb_paused INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       closed_at TEXT,
       close_method TEXT
@@ -659,6 +660,9 @@ export function initDb() {
   const caseKbCols = db.prepare('PRAGMA table_info(cases)').all() as { name: string }[];
   if (!caseKbCols.some((c) => c.name === 'kb_enabled')) {
     db.exec('ALTER TABLE cases ADD COLUMN kb_enabled INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!caseKbCols.some((c) => c.name === 'kb_paused')) {
+    db.exec('ALTER TABLE cases ADD COLUMN kb_paused INTEGER NOT NULL DEFAULT 0');
   }
 }
 
