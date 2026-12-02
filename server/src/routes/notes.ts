@@ -2,6 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import { db } from '../db/schema.js';
 import { isCaseMember } from '../plugins/auth.js';
 import { logAudit } from '../services/audit.js';
+import { enqueueNoteIndex, deleteKbDoc } from '../services/kb-ingest.js';
 
 export default async function noteRoutes(app: FastifyInstance) {
   // 案情记录列表
@@ -31,8 +32,10 @@ export default async function noteRoutes(app: FastifyInstance) {
     const info = db.prepare(
       'INSERT INTO case_notes (case_id, stage_id, content, author_id) VALUES (?, ?, ?, ?)'
     ).run(cid, stage_id || null, content.trim(), req.user!.id);
-    logAudit(req.user!.id, 'note_create', 'case_note', info.lastInsertRowid, `case=${cid}`);
-    return reply.status(201).send({ id: Number(info.lastInsertRowid) });
+    const noteId = Number(info.lastInsertRowid);
+    enqueueNoteIndex(cid, noteId);
+    logAudit(req.user!.id, 'note_create', 'case_note', noteId, `case=${cid}`);
+    return reply.status(201).send({ id: noteId });
   });
 
   // 更新案情记录（拆分 content 与 stage_id 独立更新）
@@ -47,6 +50,7 @@ export default async function noteRoutes(app: FastifyInstance) {
     if (content !== undefined) {
       if (!content?.trim()) return reply.status(400).send({ error: '内容不能为空' });
       db.prepare('UPDATE case_notes SET content = ? WHERE id = ?').run(content.trim(), nid);
+      enqueueNoteIndex(note.case_id, nid);
     }
     if (stage_id !== undefined) {
       db.prepare('UPDATE case_notes SET stage_id = ? WHERE id = ?').run(stage_id || null, nid);
@@ -84,6 +88,7 @@ export default async function noteRoutes(app: FastifyInstance) {
       return reply.status(403).send({ error: '只能删除自己的记录' });
     }
     db.prepare('DELETE FROM case_notes WHERE id = ?').run(nid);
+    deleteKbDoc(note.case_id, 'note', String(nid));
     logAudit(req.user!.id, 'note_delete', 'case_note', nid);
     return { ok: true };
   });

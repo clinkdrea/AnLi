@@ -10,6 +10,7 @@ import { triggerOCR } from '../services/ocr.js';
 import { guessMime } from '../services/mime.js';
 import { caseDir, ensureCaseDir, resolveTemplatesRoot } from '../services/settings.js';
 import { syncCaseFolder } from '../services/folder-sync.js';
+import { enqueueFileIndex, renameFileDoc, deleteKbDoc } from '../services/kb-ingest.js';
 
 export default async function fileRoutes(app: FastifyInstance) {
   // 文件列表
@@ -102,6 +103,7 @@ export default async function fileRoutes(app: FastifyInstance) {
         ).run(cid, path.basename(finalPath), path.basename(finalPath), part.mimetype, stat.size, req.user!.id);
         const fid = Number(info.lastInsertRowid);
         logAudit(req.user!.id, 'file_upload', 'file', fid, `${cid}/${path.basename(finalPath)}`);
+        enqueueFileIndex(cid, fid);
         uploaded.push({ id: fid, file_name: path.basename(finalPath) });
       }
     }
@@ -200,6 +202,7 @@ export default async function fileRoutes(app: FastifyInstance) {
     const newRel = relDir === '.' ? finalBase : path.join(relDir, finalBase);
     db.prepare('UPDATE file_records SET file_name = ?, rel_path = ? WHERE id = ?')
       .run(finalBase, newRel, fid);
+    renameFileDoc(file.case_id, fid, finalBase);
     logAudit(req.user!.id, 'file_rename', 'file', fid, `${file.file_name} -> ${finalBase}`);
     return { ok: true, file_name: finalBase, rel_path: newRel };
   });
@@ -216,6 +219,7 @@ export default async function fileRoutes(app: FastifyInstance) {
     const fullPath = path.join(caseDir(caseRow.folder_path), file.rel_path);
     if (fs.existsSync(fullPath)) fs.unlinkSync(fullPath);
     db.prepare('DELETE FROM file_records WHERE id = ?').run(fid);
+    deleteKbDoc(file.case_id, 'file', String(fid));
     logAudit(req.user!.id, 'file_delete', 'file', fid, file.file_name);
     return { ok: true };
   });

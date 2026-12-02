@@ -302,6 +302,43 @@ export function initDb() {
     );
     CREATE INDEX IF NOT EXISTS idx_ai_thread_messages_thread ON ai_thread_messages(thread_id, id);
     CREATE INDEX IF NOT EXISTS idx_ai_threads_user ON ai_threads(user_id, last_used_at);
+    -- 案件知识库文档：每个案件一份小知识库，来源可以是文件、案情记录或手动文本
+    CREATE TABLE IF NOT EXISTS kb_docs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      case_id INTEGER NOT NULL REFERENCES cases(id) ON DELETE CASCADE,
+      source_type TEXT NOT NULL CHECK(source_type IN ('file','note','manual')),
+      source_id TEXT,                          -- file_records.id / case_notes.id / 手动文档 UUID
+      title TEXT NOT NULL,
+      mime_type TEXT,
+      raw_text TEXT,                           -- 手动文档原文；文件/记录索引成功后清空
+      content_hash TEXT NOT NULL DEFAULT '',   -- 正文 + 模型 + 切块参数，用于增量跳过
+      status TEXT NOT NULL DEFAULT 'pending'
+        CHECK(status IN ('pending','indexing','ready','stale','failed','skipped')),
+      error TEXT,
+      chunk_count INTEGER NOT NULL DEFAULT 0,
+      model TEXT,
+      dim INTEGER,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(case_id, source_type, source_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_kb_docs_case ON kb_docs(case_id, status);
+    -- 案件知识库切片：embedding 为 Float32 小端 BLOB，写入前已做 L2 归一化
+    CREATE TABLE IF NOT EXISTS kb_chunks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      doc_id INTEGER NOT NULL REFERENCES kb_docs(id) ON DELETE CASCADE,
+      case_id INTEGER NOT NULL REFERENCES cases(id) ON DELETE CASCADE,
+      chunk_index INTEGER NOT NULL,
+      heading TEXT,
+      page INTEGER,
+      text TEXT NOT NULL,
+      embedding BLOB NOT NULL,
+      dim INTEGER NOT NULL,
+      model TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(doc_id, chunk_index)
+    );
+    CREATE INDEX IF NOT EXISTS idx_kb_chunks_case ON kb_chunks(case_id);
     -- 系统设置（键值对）：如 cases_root = 所有案件的主文件夹根路径（管理员配置）
     CREATE TABLE IF NOT EXISTS settings (
       key TEXT PRIMARY KEY,
@@ -601,6 +638,12 @@ export function initDb() {
     );
     CREATE UNIQUE INDEX IF NOT EXISTS idx_file_records_case_rel ON file_records(case_id, rel_path);
   `);
+
+  // 老库迁移：AI 线程消息补充引用来源（JSON 数组），用于前端展示检索片段出处
+  const threadMsgCols = db.prepare('PRAGMA table_info(ai_thread_messages)').all() as { name: string }[];
+  if (!threadMsgCols.some((c) => c.name === 'citations')) {
+    db.exec('ALTER TABLE ai_thread_messages ADD COLUMN citations TEXT');
+  }
 }
 
 export { db, DATA_DIR, CASES_DIR, TEMPLATES_DIR };

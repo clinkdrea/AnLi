@@ -38,12 +38,14 @@ import settingsRoutes from './routes/settings.js';
 import importRoutes from './routes/import.js';
 import aiRoutes from './routes/ai.js';
 import knowledgeRoutes from './routes/knowledge.js';
+import kbRoutes from './routes/kb.js';
 import auditRoutes from './routes/audit.js';
 import notificationRoutes from './routes/notifications.js';
 import exportRoutes from './routes/export.js';
 import aiAgentRoutes from './routes/ai-agent.js';
 import ocrRoutes, { initOcrRecovery, runOcrRetentionCleanup } from './routes/ocr.js';
 import { startOCRWorker } from './services/ocr.js';
+import { startKbWorker } from './services/kb-ingest.js';
 import { scanTemplates } from './services/templates-scan.js';
 import { runStartupCleanup } from './services/cleanup.js';
 import { config } from './config.js';
@@ -108,6 +110,7 @@ await app.register(settingsRoutes);
 await app.register(importRoutes);
 await app.register(aiRoutes);
 await app.register(knowledgeRoutes);
+await app.register(kbRoutes);
 await app.register(auditRoutes);
 await app.register(notificationRoutes);
 await app.register(exportRoutes);
@@ -119,6 +122,13 @@ try {
   startOCRWorker();
 } catch (e: any) {
   console.error('[OCR] 启动后台队列失败（不影响主服务）:', e?.message);
+}
+
+// 启动案件知识库索引队列
+try {
+  startKbWorker();
+} catch (e: any) {
+  console.error('[KB] 启动索引队列失败（不影响主服务）:', e?.message);
 }
 
 // OCR 断点续做：恢复上次服务关闭时未完成的任务

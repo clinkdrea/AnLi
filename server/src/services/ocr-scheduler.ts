@@ -7,6 +7,7 @@ import { db, DATA_DIR } from '../db/schema.js';
 import { config } from '../config.js';
 import { resolveMineruApiBase, resolveMineruApiToken } from './settings.js';
 import { compressPdfAsync, isCompressAvailable, type CompressPreset } from './pdf-compress.js';
+import { enqueueFileIndex } from './kb-ingest.js';
 
 // 可靠的 __dirname 替代品（ESM 环境）
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -427,6 +428,9 @@ function finalizeJob(jobId: number) {
       runSync('INSERT INTO file_ocr_text (file_id, ocr_status, ocr_text) VALUES (?, ?, ?)',
         [job.file_id, 'done', merged]);
     }
+    // OCR 完成后自动触发该文件的知识库索引
+    const fileRow = db.prepare('SELECT case_id FROM file_records WHERE id = ?').get(job.file_id) as any;
+    if (fileRow?.case_id) enqueueFileIndex(fileRow.case_id, job.file_id);
   }
 }
 

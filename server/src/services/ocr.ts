@@ -3,6 +3,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { db } from '../db/schema.js';
 import { caseDir, isOcrAutoEnabled } from './settings.js';
+import { enqueueFileIndex } from './kb-ingest.js';
 
 const OCR_SCRIPT = path.resolve(import.meta.dirname, '../../scripts/ocr.swift');
 const OCR_BIN = path.resolve(import.meta.dirname, '../../scripts/ocr');
@@ -64,6 +65,7 @@ async function processFile(fileId: number): Promise<'done' | 'failed' | 'skipped
   try {
     const text = await runOCR(fullPath);
     setOcr(fileId, 'done', text || '(未识别到文字)');
+    enqueueFileIndex(file.case_id, fileId);
     return 'done';
   } catch (e) {
     setOcr(fileId, 'failed');

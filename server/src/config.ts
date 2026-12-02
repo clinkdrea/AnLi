@@ -45,4 +45,16 @@ export const config = {
   // AI 助手可选模型（默认本地 ollama）
   AI_MODELS: (process.env.AI_MODELS || 'qwen3:8b,qwen3.6:27b')
     .split(',').map((s) => s.trim()).filter(Boolean),
+
+  // ---------- 案件知识库（本地轻量 RAG）----------
+  KB_ENABLED: process.env.KB_ENABLED !== 'false',
+  // 嵌入模型：默认 bge-m3（中文友好，1024 维）；本地未安装时可用外部 OpenAI 兼容接口
+  EMBED_MODEL: process.env.EMBED_MODEL || 'bge-m3',
+  // 期望维度：0 表示自动识别。换模型后如维度变化，旧的 chunk 会因维度不一致而无法命中
+  EMBED_DIM: Number(process.env.EMBED_DIM || 0),
+  OPENAI_EMBED_MODEL: process.env.OPENAI_EMBED_MODEL || 'text-embedding-3-small',
+  KB_CHUNK_SIZE: Number(process.env.KB_CHUNK_SIZE || 700),
+  KB_CHUNK_OVERLAP: Number(process.env.KB_CHUNK_OVERLAP || 120),
+  KB_TOP_K: Number(process.env.KB_TOP_K || 8),
+  KB_MIN_SCORE: Number(process.env.KB_MIN_SCORE || 0.2),
 };
