@@ -1,15 +1,34 @@
 import { useEffect, useState, useRef } from 'react';
-import { Send, Bot, User } from 'lucide-react';
+import { Send, Bot, User, Sparkles } from 'lucide-react';
+import { api } from '../../api';
 
 export default function AITab({ caseId }: { caseId: string }) {
   const [messages, setMessages] = useState<any[]>([]);
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
+  const [models, setModels] = useState<string[]>([]);
+  const [installedModels, setInstalledModels] = useState<string[]>([]);
+  const [defaultModel, setDefaultModel] = useState('');
+  const [model, setModel] = useState('');
   const endRef = useRef<HTMLDivElement>(null);
 
   const load = () => fetch(`/api/cases/${caseId}/ai/history`, { credentials: 'include' })
-    .then((r) => r.json()).then((d) => setMessages(d.messages || []));
+    .then((r) => r.json()).then((d) => {
+      setMessages(d.messages || []);
+      setModel(d.model || '');
+    });
   useEffect(() => { load(); }, [caseId]);
+
+  useEffect(() => {
+    api('/ai/status').then((d) => {
+      setDefaultModel(d.defaultModel || '');
+      setInstalledModels((d.ollama?.models || []).map((m: any) => m.name));
+      setModels(Array.from(new Set([
+        ...(d.models || []),
+        ...(d.ollama?.models || []).map((m: any) => m.name),
+      ])));
+    }).catch(() => {});
+  }, []);
 
   useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages]);
 
@@ -22,7 +41,7 @@ export default function AITab({ caseId }: { caseId: string }) {
     try {
       const r = await fetch(`/api/cases/${caseId}/ai/chat`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'include',
-        body: JSON.stringify({ message: userMsg }),
+        body: JSON.stringify({ message: userMsg, model: model || undefined }),
       }).then((res) => res.json());
       if (r.error) setMessages((m) => [...m, { role: 'assistant', content: `⚠️ ${r.error}` }]);
       else setMessages((m) => [...m, { role: 'assistant', content: r.reply, citations: r.citations || [] }]);
@@ -31,8 +50,25 @@ export default function AITab({ caseId }: { caseId: string }) {
     } finally { setLoading(false); }
   };
 
+  const modelMissing = !!model && installedModels.length > 0 && !installedModels.includes(model);
+
   return (
     <div className="flex flex-col h-full">
+      <div className="shrink-0 flex items-center gap-2 mb-2 text-xs text-slate-500">
+        <Sparkles className="w-3.5 h-3.5 text-slate-400" />
+        <span>对话模型</span>
+        <select value={model} onChange={(e) => setModel(e.target.value)}
+          className="border border-slate-300 rounded px-2 py-1 text-xs bg-white max-w-[260px]">
+          <option value="">默认模型{defaultModel ? `（${defaultModel}）` : ''}</option>
+          {models.map((m) => <option key={m} value={m}>{m}</option>)}
+        </select>
+        {modelMissing && (
+          <span className="text-red-600">
+            本地未安装，请执行 <code className="bg-white px-1 rounded">ollama pull {model}</code>
+          </span>
+        )}
+      </div>
+
       <div className="flex-1 overflow-auto bg-white rounded shadow p-4 space-y-3">
         {messages.length === 0 && (
           <div className="text-center text-slate-400 py-12">

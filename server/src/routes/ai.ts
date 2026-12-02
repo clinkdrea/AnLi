@@ -11,8 +11,11 @@ export default async function aiRoutes(app: FastifyInstance) {
     if (req.user!.role !== 'admin' && !isCaseMember(req.user!.id, cid)) {
       return reply.status(403).send({ error: '无权访问' });
     }
-    const { message } = req.body as any;
+    const { message, model } = req.body as any;
     if (!message?.trim()) return reply.status(400).send({ error: '消息不能为空' });
+    const selectedModel = typeof model === 'string' && model.trim()
+      ? model.trim().slice(0, 120)
+      : undefined;
 
     const history = getConversation(cid);
     try {
@@ -21,6 +24,7 @@ export default async function aiRoutes(app: FastifyInstance) {
         caseId: cid,
         message: message.trim(),
         history,
+        model: selectedModel,
         actor: { id: req.user!.id, role: req.user!.role },
       });
 
@@ -49,6 +53,7 @@ export default async function aiRoutes(app: FastifyInstance) {
     if (req.user!.role !== 'admin' && !isCaseMember(req.user!.id, cid)) {
       return reply.status(403).send({ error: '无权访问' });
     }
-    return { messages: getConversation(cid) };
+    const row = db.prepare('SELECT model FROM ai_conversations WHERE case_id = ?').get(cid) as any;
+    return { messages: getConversation(cid), model: row?.model || null };
   });
 }

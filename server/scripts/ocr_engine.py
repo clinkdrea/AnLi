@@ -256,6 +256,8 @@ def _qwen_vl_generate(image_bytes: bytes, model: str, prompt: str, timeout: int 
             }],
             'stream': False,
             'think': False,
+            # 解析完成后尽快释放显存/内存，默认 60 秒无请求即卸载；多页任务期间会持续续期
+            'keep_alive': os.environ.get('QWEN_VL_KEEP_ALIVE', '60s'),
             'options': {
                 'temperature': 0.1,
                 'num_predict': 12288,
