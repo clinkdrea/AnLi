@@ -44,6 +44,11 @@ npm install
    | `OLLAMA_URL` | 本地 Ollama 服务地址（方式一） | `http://localhost:11434` |
    | `AI_MODEL` | AI 模型名 | `qwen3:8b` |
    | `OPENAI_BASE_URL` / `OPENAI_API_KEY` | 外部 OpenAI 兼容接口（方式二，留空则不启用） | — |
+   | `KB_ENABLED` | 是否启用案件知识库（本地 RAG） | `true` |
+   | `EMBED_MODEL` | 本地嵌入模型，需先 `ollama pull` | `bge-m3` |
+   | `EMBED_DIM` | 向量维度，`0` 表示自动识别 | `0` |
+   | `KB_CHUNK_SIZE` / `KB_CHUNK_OVERLAP` | 切块大小 / 重叠字数 | `700` / `120` |
+   | `KB_TOP_K` | 每次注入提示词的检索片段数 | `8` |
 
 ## 四、启动开发服务（前后端并发）
 
@@ -101,7 +106,7 @@ AnLi/
 ├── client/              前端（React + Vite）
 │   └── src/
 │       ├── pages/        页面（Dashboard、Cases、CaseDetail 等）
-│       ├── components/   组件（case/ 下为案件详情各 Tab）
+│       ├── components/   组件（case/ 下为案件详情各 Tab，含知识库 KnowledgeTab）
 │       ├── api.ts        封装 fetch 调用
 │       └── constants.ts 前端共享常量（案件类型、状态）
 ├── server/              后端（Fastify + node:sqlite）
@@ -109,7 +114,7 @@ AnLi/
 │   │   ├── db/           数据库 schema 与种子数据
 │   │   ├── routes/        API 路由（cases、tasks、files 等）
 │   │   ├── plugins/      鉴权插件
-│   │   └── services/     OCR、审计日志等
+│   │   └── services/     OCR、知识库索引/检索、审计日志等
 │   └── .env              本地配置（不上传）
 └── package.json          monorepo 根配置
 ```
@@ -121,9 +126,32 @@ AnLi/
 - 待办事项：列表/日历视图、可关联案件或个人待办、开庭自动生成高优待办
 - 文书模板库浏览、从模板/其他案件复制文书到当前案件
 - 评论与 AI 助手右侧双 Tab 面板
+- 案件知识库（本地轻量 RAG）：每个案件独立索引，支持资料文件、案情记录、手动文本；本地嵌入 + 关键词/向量混合检索，回答带来源引用
 - OCR 文字识别：
   - 多引擎：RapidOCR / PaddleOCR / Docling / Vision（MinerU 已下线）
   - PDF 预压缩（ghostscript，三档）
   - 断点续做、任务暂停/恢复/取消
   - 调度器一键重置（🔄 按钮，解决所有任务卡死）
 - 审计日志、用户管理、权限控制
+
+## 十、案件知识库（本地 RAG）
+
+每个案件有独立知识库。资料文件、案情记录和手动文本会自动切块并写入本地向量索引；AI 助手回答前先检索本案片段，并在回答下方标注来源。
+
+首次使用：
+
+1. 安装嵌入模型（二选一）：
+   - 推荐：`ollama pull bge-m3`（中文效果更好，1024 维）
+   - 或使用已安装的模型：在 `server/.env` 设置 `EMBED_MODEL=nomic-embed-text`
+2. 打开案件 →「知识库」→「重建索引」，等待状态变为「已就绪」。
+3. 在「检索测试」输入问题，确认能命中相关片段。
+4. 回到「AI 助手」提问，回答下方会显示引用来源。
+
+说明：
+
+- 扫描件/图片/PDF 需要先在「OCR 中心」或「文书资料」完成 OCR；未 OCR 的文件会显示「跳过」，OCR 完成后自动重新入队。
+- `docx` 在 macOS 上用系统 `textutil` 抽取，其他平台回退 `python-docx`；纯文本/Markdown 直接读取。
+- 向量数据保存在 `server/data/anli.db` 的 `kb_chunks` 表，属于派生数据，可随时重建。
+- 换 `EMBED_MODEL` 后启动服务会把旧索引标为「需更新」，点「重建索引」即可。
+- 检索只针对当前案件，权限跟随案件成员；管理员可跨案件访问。
+- 设置 `KB_ENABLED=false` 可完全关闭索引与检索，AI 助手退回原有案件上下文模式。

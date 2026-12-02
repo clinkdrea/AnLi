@@ -57,4 +57,6 @@ export const config = {
   KB_CHUNK_OVERLAP: Number(process.env.KB_CHUNK_OVERLAP || 120),
   KB_TOP_K: Number(process.env.KB_TOP_K || 8),
   KB_MIN_SCORE: Number(process.env.KB_MIN_SCORE || 0.2),
+  // 每轮索引处理的文档数（大批量案卷可适当调大）
+  KB_INDEX_BATCH: Number(process.env.KB_INDEX_BATCH || 10),
 };

@@ -312,9 +312,12 @@ async function processDoc(docId: number) {
       throw e;
     }
   } catch (e: any) {
+    const msg = String(e?.message || e);
+    // 等待 OCR 的文件先跳过；OCR 完成后会自动重新入队，避免每轮重复失败
+    const status = /尚未.*OCR|OCR.*未完成/.test(msg) ? 'skipped' : 'failed';
     db.prepare(
-      "UPDATE kb_docs SET status = 'failed', error = ?, updated_at = datetime('now') WHERE id = ?"
-    ).run(String(e?.message || e).slice(0, 500), docId);
+      'UPDATE kb_docs SET status = ?, error = ?, updated_at = datetime(\'now\') WHERE id = ?'
+    ).run(status, msg.slice(0, 500), docId);
   }
 }
 
@@ -395,8 +398,9 @@ export async function runKbQueue() {
   if (workerRunning || !config.KB_ENABLED) return;
   workerRunning = true;
   try {
-    // 每轮最多处理 2 个，避免长时间占用事件循环
-    for (let i = 0; i < 2; i++) {
+    // 每轮处理一小批，兼顾吞吐与事件循环响应
+    const batch = Math.max(1, Math.min(config.KB_INDEX_BATCH, 50));
+    for (let i = 0; i < batch; i++) {
       const next = db.prepare(
         `SELECT id FROM kb_docs WHERE status IN ('pending','stale')
          ORDER BY updated_at ASC LIMIT 1`
@@ -418,6 +422,6 @@ export function startKbWorker() {
     "UPDATE kb_docs SET status = 'stale' WHERE status = 'ready' AND model IS NOT NULL AND model != ?"
   ).run(config.EMBED_MODEL);
 
-  setInterval(() => { runKbQueue().catch(() => {}); }, 30_000);
+  setInterval(() => { runKbQueue().catch(() => {}); }, 5_000);
   setTimeout(() => { runKbQueue().catch(() => {}); }, 1000);
 }
