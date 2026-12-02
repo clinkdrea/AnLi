@@ -2,7 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import { db } from '../db/schema.js';
 import { isCaseMember } from '../plugins/auth.js';
 import { logAudit } from '../services/audit.js';
-import { deleteKbDoc } from '../services/kb-ingest.js';
+import { enqueueNoteIndex, deleteKbDoc } from '../services/kb-ingest.js';
 
 export default async function noteRoutes(app: FastifyInstance) {
   // 案情记录列表
@@ -33,6 +33,7 @@ export default async function noteRoutes(app: FastifyInstance) {
       'INSERT INTO case_notes (case_id, stage_id, content, author_id) VALUES (?, ?, ?, ?)'
     ).run(cid, stage_id || null, content.trim(), req.user!.id);
     const noteId = Number(info.lastInsertRowid);
+    enqueueNoteIndex(cid, noteId);
     logAudit(req.user!.id, 'note_create', 'case_note', noteId, `case=${cid}`);
     return reply.status(201).send({ id: noteId });
   });
@@ -49,6 +50,7 @@ export default async function noteRoutes(app: FastifyInstance) {
     if (content !== undefined) {
       if (!content?.trim()) return reply.status(400).send({ error: '内容不能为空' });
       db.prepare('UPDATE case_notes SET content = ? WHERE id = ?').run(content.trim(), nid);
+      enqueueNoteIndex(note.case_id, nid);
     }
     if (stage_id !== undefined) {
       db.prepare('UPDATE case_notes SET stage_id = ? WHERE id = ?').run(stage_id || null, nid);

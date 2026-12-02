@@ -45,6 +45,7 @@ const STATUS_META: Record<string, { label: string; cls: string }> = {
 
 const SOURCE_LABEL: Record<string, string> = {
   file: '文书资料',
+  note: '案情记录',
 };
 
 function docStage(d: KbDoc): { label: string; cls: string; detail?: string } {
@@ -222,7 +223,7 @@ export default function KnowledgeTab({ caseId }: { caseId: string }) {
             <h3 className="font-bold">案件知识库</h3>
           </div>
           <p className="text-xs text-slate-400 mt-1 leading-relaxed">
-            数据来源：案件「文书资料」中的文件。请在「文书资料」Tab 上传和管理文件，这里只负责解析、索引和检索。
+            数据来源：案件「文书资料」中的文件，以及「案情记录」中的文本。文件请在「文书资料」Tab 上传和管理，这里负责解析、索引和检索。
           </p>
         </div>
 
@@ -321,7 +322,7 @@ export default function KnowledgeTab({ caseId }: { caseId: string }) {
         <div className="flex-1 min-h-0 px-4 pb-4 xl:overflow-y-auto">
         {docs.length === 0 ? (
           <div className="text-sm text-slate-400 py-12 text-center leading-relaxed">
-            暂无索引文档。请先在「文书资料」中上传文件；进入知识库后会自动加载并解析，不需要手动入库。
+            暂无索引文档。请先在「文书资料」中上传文件或添加案情记录；进入知识库后会自动加载并解析，不需要手动入库。
           </div>
         ) : (
           <div className="divide-y">

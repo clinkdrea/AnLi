@@ -8,7 +8,7 @@ import { config } from '../config.js';
 import { caseDir } from './settings.js';
 import { startJob, cancelJobs } from './ocr-scheduler.js';
 import {
-  enqueueFileIndex, isSupportedFile, enableKbForCase,
+  enqueueFileIndex, enqueueNoteIndex, isSupportedFile, enableKbForCase,
 } from './kb-ingest.js';
 
 export type ParseState = 'text' | 'ocr_done' | 'queued' | 'running' | 'failed' | 'deferred';
@@ -204,7 +204,7 @@ export interface IngestStats {
   maxAutoParse: number;
 }
 
-// 一键入库：发现案件文件与案情记录，自动解析需要 OCR 的文件，再交给索引 worker
+// 自动加载：发现案件文书资料与案情记录，自动解析需要 OCR 的文件，再交给索引 worker
 export async function syncCaseForIngest(caseId: number, userId?: number): Promise<IngestStats> {
   const maxAutoParse = Math.max(1, config.KB_MAX_AUTO_PARSE);
   const caseRow = db.prepare('SELECT kb_paused FROM cases WHERE id = ?').get(caseId) as any;
@@ -218,15 +218,18 @@ export async function syncCaseForIngest(caseId: number, userId?: number): Promis
   // 进入知识库即启用；之后新文件/OCR 结果自动同步
   enableKbForCase(caseId);
 
-  // 清理已删除来源留下的孤儿文档；知识库只保留文书资料
+  // 清理已删除来源留下的孤儿文档；手动文本不再进入知识库
   db.prepare(
     `DELETE FROM kb_docs
      WHERE case_id = ? AND source_type = 'file'
        AND NOT EXISTS (SELECT 1 FROM file_records f WHERE f.id = CAST(kb_docs.source_id AS INTEGER))`
   ).run(caseId);
   db.prepare(
-    "DELETE FROM kb_docs WHERE case_id = ? AND source_type IN ('note','manual')"
+    `DELETE FROM kb_docs
+     WHERE case_id = ? AND source_type = 'note'
+       AND NOT EXISTS (SELECT 1 FROM case_notes n WHERE n.id = CAST(kb_docs.source_id AS INTEGER))`
   ).run(caseId);
+  db.prepare("DELETE FROM kb_docs WHERE case_id = ? AND source_type = 'manual'").run(caseId);
 
   const backlog = (db.prepare(
     "SELECT COUNT(*) AS c FROM ocr_jobs WHERE case_id = ? AND status IN ('pending','processing','paused')"
@@ -265,6 +268,10 @@ export async function syncCaseForIngest(caseId: number, userId?: number): Promis
       ).run(String(e?.message || e).slice(0, 500), caseId, String(f.id));
     }
   }
+
+  // 案情记录也进入知识库，和文书资料一起参与向量检索
+  const notes = db.prepare('SELECT id FROM case_notes WHERE case_id = ?').all(caseId) as any[];
+  for (const n of notes) enqueueNoteIndex(caseId, n.id, { force: true });
 
   return stats;
 }
@@ -314,7 +321,7 @@ export function ensureCaseAutoIngest(caseId: number, userId?: number) {
   const row = db.prepare('SELECT kb_enabled, kb_paused FROM cases WHERE id = ?').get(caseId) as any;
   if (!row || row.kb_paused) return;
 
-  const missing = (db.prepare(
+  const missingFiles = (db.prepare(
     `SELECT COUNT(*) AS c FROM file_records f
      WHERE f.case_id = ?
        AND NOT EXISTS (
@@ -323,8 +330,17 @@ export function ensureCaseAutoIngest(caseId: number, userId?: number) {
        )`
   ).get(caseId, caseId) as any)?.c || 0;
 
+  const missingNotes = (db.prepare(
+    `SELECT COUNT(*) AS c FROM case_notes n
+     WHERE n.case_id = ?
+       AND NOT EXISTS (
+         SELECT 1 FROM kb_docs d
+         WHERE d.case_id = ? AND d.source_type = 'note' AND d.source_id = CAST(n.id AS TEXT)
+       )`
+  ).get(caseId, caseId) as any)?.c || 0;
+
   if (!row.kb_enabled) enableKbForCase(caseId);
-  if (!row.kb_enabled || Number(missing) > 0) {
+  if (!row.kb_enabled || Number(missingFiles) + Number(missingNotes) > 0) {
     if (autoSyncRunning.has(caseId)) return;
     autoSyncRunning.add(caseId);
     syncCaseForIngest(caseId, userId)

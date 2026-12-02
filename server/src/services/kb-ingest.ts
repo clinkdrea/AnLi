@@ -369,9 +369,17 @@ export async function getDocParseDetail(caseId: number, docId: number) {
   const doc = db.prepare('SELECT * FROM kb_docs WHERE id = ? AND case_id = ?').get(docId, caseId) as any;
   if (!doc) return null;
 
+  if (doc.source_type === 'note') {
+    const note = db.prepare('SELECT content FROM case_notes WHERE id = ?').get(Number(doc.source_id)) as any;
+    return {
+      tool: '案情记录',
+      text: note?.content || doc.raw_text || '', truncated: false,
+      job: null, pages: [], pagesTruncated: false,
+    };
+  }
   if (doc.source_type !== 'file') {
     return {
-      tool: doc.source_type === 'note' ? '案情记录' : '手动文本',
+      tool: '手动文本',
       text: doc.raw_text || '', truncated: false,
       job: null, pages: [], pagesTruncated: false,
     };
@@ -458,15 +466,19 @@ export function renameFileDoc(caseId: number, fileId: number, title: string) {
 }
 
 export function enqueueNoteIndex(caseId: number, noteId: number, opts: { force?: boolean } = {}) {
-  if (!opts.force && !isKbEnabledForCase(caseId)) return;
+  if (!opts.force && (!isKbEnabledForCase(caseId) || isKbPaused(caseId))) return;
   const note = db.prepare('SELECT content FROM case_notes WHERE id = ?').get(noteId) as any;
   if (!note) return;
+  const preview = String(note.content || '').replace(/\s+/g, ' ').trim();
+  const title = preview
+    ? `案情记录：${preview.slice(0, 40)}${preview.length > 40 ? '…' : ''}`
+    : `案情记录 #${noteId}`;
   db.prepare(
     `INSERT INTO kb_docs (case_id, source_type, source_id, title, status)
      VALUES (?, 'note', ?, ?, 'pending')
      ON CONFLICT(case_id, source_type, source_id) DO UPDATE SET
-       status = 'pending', error = NULL, updated_at = datetime('now')`
-  ).run(caseId, String(noteId), `案情记录 #${noteId}`);
+       title = excluded.title, status = 'pending', error = NULL, updated_at = datetime('now')`
+  ).run(caseId, String(noteId), title);
 }
 
 export function deleteKbDoc(caseId: number, sourceType: 'file' | 'note' | 'manual', sourceId: string) {
