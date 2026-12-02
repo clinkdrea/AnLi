@@ -5,7 +5,7 @@ import { isCaseMember } from '../plugins/auth.js';
 import { logAudit } from '../services/audit.js';
 import { getEmbeddingStatus } from '../services/embeddings.js';
 import { retrieve } from '../services/kb.js';
-import { getDocParseDetail } from '../services/kb-ingest.js';
+import { getDocParseDetail, KB_OCR_ENGINES } from '../services/kb-ingest.js';
 import {
   retryDocParse, ensureCaseAutoIngest, pauseCaseKb, resumeCaseKb, type ParseResult,
 } from '../services/kb-pipeline.js';
@@ -204,6 +204,26 @@ export default async function kbRoutes(app: FastifyInstance) {
       return { ok: true, parse };
     } catch (e: any) {
       return reply.status(400).send({ error: e?.message || '重试失败' });
+    }
+  });
+
+  // 强制重新解析：图片 / 扫描版 PDF 可指定 OCR 引擎重跑
+  app.post('/api/cases/:id/kb/docs/:docId/reparse', async (req, reply) => {
+    const cid = Number((req.params as any).id);
+    if (!canAccessCase(req, reply, cid)) return;
+
+    const docId = Number((req.params as any).docId);
+    const engine = (req.body as any)?.engine;
+    if (engine && !KB_OCR_ENGINES.includes(engine)) {
+      return reply.status(400).send({ error: '不支持的解析引擎' });
+    }
+    try {
+      const parse: ParseResult = await retryDocParse(cid, docId, req.user!.id, {
+        forceReparse: true, engine,
+      });
+      return { ok: true, parse };
+    } catch (e: any) {
+      return reply.status(400).send({ error: e?.message || '重新解析失败' });
     }
   });
 

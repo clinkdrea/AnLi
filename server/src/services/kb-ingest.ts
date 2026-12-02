@@ -67,6 +67,8 @@ export function isSupportedFile(fileName: string): boolean {
 }
 
 // 按标题把正文拆成章节；PDF 等按页传入时 page 有意义
+export const KB_OCR_ENGINES = ['rapidocr', 'docling', 'paddleocr', 'vision'];
+
 export function splitSections(text: string, page: number | null): KbSection[] {
   const normalized = String(text || '').replace(/\r\n?/g, '\n');
   const lines = normalized.split('\n');
@@ -375,6 +377,7 @@ export async function getDocParseDetail(caseId: number, docId: number) {
       tool: '案情记录',
       text: note?.content || doc.raw_text || '', truncated: false,
       job: null, pages: [], pagesTruncated: false,
+      fileKind: 'note', canReparse: false, currentEngine: null, engines: [],
     };
   }
   if (doc.source_type !== 'file') {
@@ -382,11 +385,18 @@ export async function getDocParseDetail(caseId: number, docId: number) {
       tool: '手动文本',
       text: doc.raw_text || '', truncated: false,
       job: null, pages: [], pagesTruncated: false,
+      fileKind: 'manual', canReparse: false, currentEngine: null, engines: [],
     };
   }
 
   const fileId = Number(doc.source_id);
   const file = db.prepare('SELECT file_name FROM file_records WHERE id = ?').get(fileId) as any;
+  const ext = path.extname(file?.file_name || '').toLowerCase();
+  const isImage = IMAGE_EXTS.has(ext);
+  const isPdf = ext === '.pdf';
+  const fileKind = isImage ? 'image' : isPdf ? 'pdf' : ext === '.docx' ? 'docx' : 'text';
+  const ocrRow = db.prepare('SELECT ocr_status FROM file_ocr_text WHERE file_id = ?').get(fileId) as any;
+  const hasOcrText = ocrRow?.ocr_status === 'done';
   // 已就绪文档优先展示成功任务；失败的文档展示最近一次尝试，便于定位问题
   const doneJob = doc.status === 'ready'
     ? db.prepare(
@@ -397,6 +407,13 @@ export async function getDocParseDetail(caseId: number, docId: number) {
     || (doc.parse_job_id
       ? db.prepare('SELECT * FROM ocr_jobs WHERE id = ?').get(doc.parse_job_id)
       : db.prepare('SELECT * FROM ocr_jobs WHERE file_id = ? ORDER BY id DESC LIMIT 1').get(fileId))) as any;
+
+  const canReparse = isImage || (isPdf && (!!job || hasOcrText));
+  const currentEngine = job?.engine || (isImage || isPdf ? config.KB_OCR_ENGINE : null);
+  const meta = {
+    fileKind, canReparse, currentEngine,
+    engines: canReparse ? KB_OCR_ENGINES : [],
+  };
 
   if (job) {
     const pages = db.prepare(
@@ -422,6 +439,7 @@ export async function getDocParseDetail(caseId: number, docId: number) {
         preview: String(p.text || '').slice(0, 300),
       })),
       pagesTruncated: pages.length > PAGE_PREVIEW_LIMIT,
+      ...meta,
     };
   }
 
@@ -433,12 +451,14 @@ export async function getDocParseDetail(caseId: number, docId: number) {
     return {
       tool: toolLabelForFile(file?.file_name || doc.title),
       text, truncated, job: null, pages: [], pagesTruncated: false,
+      ...meta,
     };
   } catch (e: any) {
     return {
       tool: toolLabelForFile(file?.file_name || doc.title),
       text: '', truncated: false, error: e?.message || '无法读取解析文本',
       job: null, pages: [], pagesTruncated: false,
+      ...meta,
     };
   }
 }

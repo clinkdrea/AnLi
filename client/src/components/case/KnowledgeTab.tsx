@@ -48,6 +48,13 @@ const SOURCE_LABEL: Record<string, string> = {
   note: '案情记录',
 };
 
+const ENGINE_LABELS: Record<string, string> = {
+  rapidocr: 'RapidOCR（默认，速度快）',
+  docling: 'Docling（版面/表格更好）',
+  paddleocr: 'PaddleOCR',
+  vision: '视觉模型',
+};
+
 const RECENT_LIMIT = 300;
 
 function docStage(d: KbDoc): { label: string; cls: string; detail?: string } {
@@ -102,6 +109,8 @@ export default function KnowledgeTab({ caseId }: { caseId: string }) {
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState('');
   const [detailTab, setDetailTab] = useState<'text' | 'pages'>('text');
+  const [reparseEngine, setReparseEngine] = useState('rapidocr');
+  const [reparsing, setReparsing] = useState(false);
 
   const load = async () => {
     setLoading(true);
@@ -178,10 +187,31 @@ export default function KnowledgeTab({ caseId }: { caseId: string }) {
     try {
       const r = await api(`/cases/${caseId}/kb/docs/${d.id}/parse-result`);
       setDetail(r);
+      setReparseEngine(r.engines?.includes(r.currentEngine) ? r.currentEngine : 'rapidocr');
     } catch (e: any) {
       setDetailError(e.message || '加载解析结果失败');
     } finally {
       setDetailLoading(false);
+    }
+  };
+
+  const reparse = async () => {
+    if (!detailDoc) return;
+    const label = ENGINE_LABELS[reparseEngine] || reparseEngine;
+    if (!confirm(`确认用「${label}」重新解析「${detailDoc.title}」？\n\n旧索引会被清空，解析完成后自动重建。`)) return;
+    setReparsing(true);
+    try {
+      await api(`/cases/${caseId}/kb/docs/${detailDoc.id}/reparse`, {
+        method: 'POST',
+        body: JSON.stringify({ engine: reparseEngine }),
+      });
+      setNotice(`已提交重新解析：${detailDoc.title}（${label}）`);
+      setDetailDoc(null);
+      await load();
+    } catch (e: any) {
+      alert(e.message || '重新解析失败');
+    } finally {
+      setReparsing(false);
     }
   };
 
@@ -493,6 +523,29 @@ export default function KnowledgeTab({ caseId }: { caseId: string }) {
             {(detail?.error || detail?.job?.error) && (
               <div className="shrink-0 mx-5 mt-3 text-xs text-red-700 bg-red-50 border border-red-200 rounded px-3 py-2">
                 {detail.error || detail.job.error}
+              </div>
+            )}
+
+            {detail?.canReparse && (
+              <div className="shrink-0 px-5 py-2.5 border-b bg-amber-50/60 flex flex-wrap items-center gap-2">
+                <span className="text-xs font-medium text-slate-700">重新解析</span>
+                <select value={reparseEngine}
+                  onChange={(e) => setReparseEngine(e.target.value)}
+                  className="text-xs border border-slate-300 rounded px-2 py-1.5 bg-white">
+                  {(detail.engines || []).map((e: string) => (
+                    <option key={e} value={e}>{ENGINE_LABELS[e] || e}</option>
+                  ))}
+                </select>
+                <button onClick={reparse}
+                  disabled={reparsing || (!!detail.job && ['pending', 'processing', 'running', 'paused'].includes(detail.job.status))}
+                  className="text-xs px-3 py-1.5 bg-amber-600 text-white rounded hover:bg-amber-700 disabled:opacity-50">
+                  {reparsing ? '提交中…' : '开始重新解析'}
+                </button>
+                <span className="text-[11px] text-slate-500">
+                  {detail.job && ['pending', 'processing', 'running', 'paused'].includes(detail.job.status)
+                    ? '当前任务正在解析，完成或停止后才能重新解析'
+                    : '会清空旧索引，重新 OCR 并自动重建'}
+                </span>
               </div>
             )}
 

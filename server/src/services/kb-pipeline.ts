@@ -8,7 +8,7 @@ import { config } from '../config.js';
 import { caseDir } from './settings.js';
 import { startJob, cancelJobs } from './ocr-scheduler.js';
 import {
-  enqueueFileIndex, enqueueNoteIndex, isSupportedFile, enableKbForCase,
+  enqueueFileIndex, enqueueNoteIndex, isSupportedFile, enableKbForCase, KB_OCR_ENGINES,
 } from './kb-ingest.js';
 
 export type ParseState = 'text' | 'ocr_done' | 'queued' | 'running' | 'failed' | 'deferred';
@@ -22,7 +22,7 @@ export interface ParseResult {
 
 const NO_PARSE_EXTS = new Set(['.txt', '.md', '.markdown', '.csv', '.json', '.log', '.docx']);
 const IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tiff', '.tif', '.heic', '.webp']);
-const VALID_ENGINES = new Set(['rapidocr', 'docling', 'paddleocr', 'vision']);
+const VALID_ENGINES = new Set(KB_OCR_ENGINES);
 
 let _pyCache: string | null = null;
 function findPython(): string {
@@ -79,10 +79,12 @@ function latestJob(fileId: number): any {
   ).get(fileId);
 }
 
-async function createOcrJob(file: any, absPath: string, userId?: number): Promise<number> {
+async function createOcrJob(file: any, absPath: string, userId?: number, engineOverride?: string): Promise<number> {
   const ext = path.extname(file.file_name || '').toLowerCase();
   const totalPages = ext === '.pdf' ? await countPdfPages(absPath) : 1;
-  const engine = VALID_ENGINES.has(config.KB_OCR_ENGINE) ? config.KB_OCR_ENGINE : 'rapidocr';
+  const engine = engineOverride && VALID_ENGINES.has(engineOverride)
+    ? engineOverride
+    : (VALID_ENGINES.has(config.KB_OCR_ENGINE) ? config.KB_OCR_ENGINE : 'rapidocr');
 
   const info = db.prepare(
     `INSERT INTO ocr_jobs
@@ -98,7 +100,7 @@ async function createOcrJob(file: any, absPath: string, userId?: number): Promis
 // 判断单个文件如何进入知识库，必要时自动创建并启动 OCR 任务
 export async function ensureFileParse(
   fileId: number,
-  opts: { userId?: number; retryFailed?: boolean; newJobBudget?: number } = {},
+  opts: { userId?: number; retryFailed?: boolean; newJobBudget?: number; forceReparse?: boolean; engine?: string } = {},
 ): Promise<ParseResult> {
   const file = db.prepare(
     `SELECT fr.*, c.folder_path FROM file_records fr
@@ -114,17 +116,16 @@ export async function ensureFileParse(
   if (NO_PARSE_EXTS.has(ext)) return { state: 'text' };
 
   const ocr = db.prepare('SELECT ocr_status FROM file_ocr_text WHERE file_id = ?').get(fileId) as any;
-  if (ocr?.ocr_status === 'done') return { state: 'ocr_done' };
+  if (!opts.forceReparse && ocr?.ocr_status === 'done') return { state: 'ocr_done' };
 
-  // PDF 先探测文字层，避免对电子版 PDF 做不必要的 OCR
-  if (ext === '.pdf') {
+  // PDF 先探测文字层，避免对电子版 PDF 做不必要的 OCR；强制重解析时跳过该捷径
+  if (!opts.forceReparse && ext === '.pdf') {
     const len = await pdfTextLength(absPath);
     if (len >= 100) return { state: 'text' };
   }
 
   const job = latestJob(fileId);
   if (job) {
-    if (job.status === 'done') return { state: 'ocr_done', jobId: job.id };
     if (job.status === 'processing' || job.status === 'running') {
       return { state: 'running', jobId: job.id };
     }
@@ -132,9 +133,13 @@ export async function ensureFileParse(
       startJob(job.id).catch(() => {});
       return { state: 'queued', jobId: job.id };
     }
-    // failed / canceled：默认交给用户显式重试，避免每次入库都重复创建任务
-    if (!opts.retryFailed) {
-      return { state: 'failed', jobId: job.id, message: job.error_msg || '解析失败' };
+    // 强制重解析时忽略已完成任务，继续创建新任务
+    if (!opts.forceReparse) {
+      if (job.status === 'done') return { state: 'ocr_done', jobId: job.id };
+      // failed / canceled：默认交给用户显式重试，避免每次入库都重复创建任务
+      if (!opts.retryFailed) {
+        return { state: 'failed', jobId: job.id, message: job.error_msg || '解析失败' };
+      }
     }
   }
 
@@ -143,7 +148,7 @@ export async function ensureFileParse(
     return { state: 'deferred', message: '超过单次解析上限，请再次点击一键入库分批处理' };
   }
 
-  const jobId = await createOcrJob(file, absPath, opts.userId);
+  const jobId = await createOcrJob(file, absPath, opts.userId, opts.engine);
   startJob(jobId).catch(() => {});
   return { state: 'queued', jobId, created: true };
 }
@@ -277,18 +282,41 @@ export async function syncCaseForIngest(caseId: number, userId?: number): Promis
 }
 
 // 单文档重新解析：失败/取消的 OCR 任务会新建一个，已完成的文档直接重新索引
-export async function retryDocParse(caseId: number, docId: number, userId?: number): Promise<ParseResult> {
+export async function retryDocParse(
+  caseId: number,
+  docId: number,
+  userId?: number,
+  opts: { forceReparse?: boolean; engine?: string } = {},
+): Promise<ParseResult> {
   const doc = db.prepare('SELECT * FROM kb_docs WHERE id = ? AND case_id = ?').get(docId, caseId) as any;
   if (!doc) throw new Error('文档不存在');
 
   if (doc.source_type !== 'file') {
+    if (opts.forceReparse) throw new Error('只有图片或扫描版 PDF 支持重新解析');
     db.prepare(
       `UPDATE kb_docs SET status = 'pending', content_hash = '', error = NULL, updated_at = datetime('now') WHERE id = ?`
     ).run(docId);
     return { state: 'text' };
   }
 
-  const r = await ensureFileParse(Number(doc.source_id), { userId, retryFailed: true });
+  if (opts.forceReparse) {
+    const file = db.prepare('SELECT file_name FROM file_records WHERE id = ?').get(Number(doc.source_id)) as any;
+    const ext = path.extname(file?.file_name || '').toLowerCase();
+    if (!IMAGE_EXTS.has(ext) && ext !== '.pdf') {
+      throw new Error('只有图片或扫描版 PDF 支持重新解析');
+    }
+    const latest = latestJob(Number(doc.source_id));
+    if (latest && ['pending', 'processing', 'running', 'paused'].includes(latest.status)) {
+      throw new Error('该文档正在解析中，请稍后再试');
+    }
+    // 旧片段先清空，避免重解析期间继续检索到错误文本
+    db.prepare('DELETE FROM kb_chunks WHERE doc_id = ?').run(docId);
+    db.prepare("UPDATE kb_docs SET chunk_count = 0 WHERE id = ?").run(docId);
+  }
+
+  const r = await ensureFileParse(Number(doc.source_id), {
+    userId, retryFailed: true, forceReparse: opts.forceReparse, engine: opts.engine,
+  });
   applyParseState(caseId, Number(doc.source_id), r);
   return r;
 }
