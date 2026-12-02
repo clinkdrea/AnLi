@@ -42,11 +42,10 @@ export async function getOllamaStatus(): Promise<{ online: boolean; models: Olla
 }
 
 // 聚合案件上下文（调用方需先做案件成员权限校验）
-export function buildCaseContext(caseId: number): string {
+export function buildCaseContext(caseId: number, opts: { skipOcr?: boolean } = {}): string {
   const c = db.prepare('SELECT * FROM cases WHERE id = ?').get(caseId) as any;
   if (!c) throw new Error('案件不存在');
 
-  const kbReady = hasReadyKb(caseId);
   const lines: string[] = [];
   lines.push(`【案件档案】`);
   lines.push(`案件编号：${c.case_no}`);
@@ -137,7 +136,7 @@ export function buildCaseContext(caseId: number): string {
       lines.push(`  - ${f.file_name}（${f.mime_type || '未知类型'}${sizeKb ? '，' + sizeKb : ''}，OCR：${f.ocr_status}）`);
     }
     // 已启用知识库时，不再把 OCR 全文硬塞进提示词，改为按问题检索后注入
-    if (!kbReady) {
+    if (!opts.skipOcr) {
       const ocrBlocks: string[] = [];
       let used = 0;
       for (const f of files) {
@@ -234,6 +233,23 @@ export async function agentChat(
   }
 
   // 系统提示：律师 Agent 定位 + 案件上下文 + skill 指令
+  // 先检索知识库，再决定是否跳过 OCR 全文；检索失败时保留 OCR 作为兜底
+  const kbReady = input.caseId ? hasReadyKb(input.caseId) : false;
+  let kbResult: { text: string; citations: Citation[]; count: number } = {
+    text: '', citations: [], count: 0,
+  };
+  let kbFailed = false;
+  if (config.KB_ENABLED && input.caseId) {
+    try {
+      kbResult = await buildRetrievedContext(input.caseId, input.message, config.KB_TOP_K);
+    } catch (e: any) {
+      kbFailed = true;
+      // 知识库不可用不应阻断正常对话
+      console.warn('[KB] 检索失败，回退普通上下文:', e?.message || e);
+    }
+  }
+  const skipOcr = kbResult.count > 0 || (kbReady && !kbFailed);
+
   const sysParts: string[] = [
     '你是「案理」平台内置的律师专用 AI Agent，服务对象是中国执业律师与律师团队。',
     '要求：',
@@ -243,33 +259,25 @@ export async function agentChat(
     '4. 涉及具体法律文书产出时，遵循已加载 skill 的流程与格式；无匹配 skill 时给出专业草稿并提示律师复核。',
   ];
   if (input.caseId) {
-    sysParts.push('\n' + buildCaseContext(input.caseId));
+    sysParts.push('\n' + buildCaseContext(input.caseId, { skipOcr }));
   } else {
     sysParts.push('\n当前未选择具体案件，按通用法律咨询/办案助手模式回答；如问题需要个案信息，请提示用户先选择案件。');
   }
 
-  // 案件知识库检索：命中片段注入系统提示，并返回引用来源
+  // 命中片段注入系统提示，并返回引用来源
   let citations: Citation[] = [];
-  if (config.KB_ENABLED && input.caseId) {
-    try {
-      const kb = await buildRetrievedContext(input.caseId, input.message, config.KB_TOP_K);
-      if (kb.count) {
-        citations = kb.citations;
-        sysParts.push('\n【检索片段】\n' + kb.text);
-        sysParts.push(
-          '\n【引用要求】\n' +
-          '1. 只能依据【案件档案】和【检索片段】回答；材料不足时明确回答「档案未提及」。\n' +
-          '2. 每条事实后用 [来源: 文件名 第X页] 标注，不得编造法条编号、案号或司法解释名称。'
-        );
-      } else if (hasReadyKb(input.caseId)) {
-        sysParts.push(
-          '\n【检索片段】\n本案知识库未检索到与问题直接相关的片段；材料不足时请明确回答「档案未提及」。'
-        );
-      }
-    } catch (e: any) {
-      // 知识库不可用不应阻断正常对话
-      console.warn('[KB] 检索失败，回退普通上下文:', e?.message || e);
-    }
+  if (kbResult.count) {
+    citations = kbResult.citations;
+    sysParts.push('\n【检索片段】\n' + kbResult.text);
+    sysParts.push(
+      '\n【引用要求】\n' +
+      '1. 只能依据【案件档案】和【检索片段】回答；材料不足时明确回答「档案未提及」。\n' +
+      '2. 每条事实后用 [来源: 文件名 第X页] 标注，不得编造法条编号、案号或司法解释名称。'
+    );
+  } else if (kbReady && !kbFailed) {
+    sysParts.push(
+      '\n【检索片段】\n本案知识库未检索到与问题直接相关的片段；材料不足时请明确回答「档案未提及」。'
+    );
   }
 
   const skillsPrompt = buildSkillsPrompt(input.skills);

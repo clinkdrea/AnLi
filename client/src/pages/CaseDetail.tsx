@@ -9,9 +9,10 @@ import TasksTab from '../components/case/TasksTab';
 import CommentsTab from '../components/case/CommentsTab';
 import ContactsTab from '../components/case/ContactsTab';
 import AITab from '../components/case/AITab';
+import KnowledgeTab from '../components/case/KnowledgeTab';
 import TaskDetail from '../components/case/TaskDetail';
 
-const TABS = ['概览', '看板', '待办', '时间轴', '文书资料', 'AI 助手'];
+const TABS = ['概览', '看板', '待办', '时间轴', '文书资料', '知识库', 'AI 助手'];
 
 export default function CaseDetail() {
   const { id } = useParams();
@@ -87,7 +88,8 @@ export default function CaseDetail() {
           {tab === 2 && <TasksTab key={`tasks-${taskRefreshKey}`} caseId={id!} onOpenTask={setOpenTaskId} />}
           {tab === 3 && <TimelineTab caseId={id!} />}
           {tab === 4 && <FilesTab caseId={id!} onChanged={load} />}
-          {tab === 5 && <AITab caseId={id!} />}
+          {tab === 5 && <KnowledgeTab caseId={id!} />}
+          {tab === 6 && <AITab caseId={id!} />}
         </div>
       </div>
 
