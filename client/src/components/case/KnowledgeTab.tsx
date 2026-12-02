@@ -287,7 +287,7 @@ export default function KnowledgeTab({ caseId }: { caseId: string }) {
             {busy === 'pause' || busy === 'resume'
               ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
               : paused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
-            {paused ? '开始加载' : '暂停'}
+            {paused ? '开始解析' : '暂停'}
           </button>
           <button onClick={load} disabled={!!busy}
             className="w-full flex items-center justify-center gap-1 text-xs px-3 py-2 border border-slate-300 rounded hover:bg-slate-50 disabled:opacity-50">
@@ -333,7 +333,7 @@ export default function KnowledgeTab({ caseId }: { caseId: string }) {
             : 'text-slate-500 bg-slate-50 border-slate-200'
         }`}>
           {paused
-            ? '已暂停自动加载。点击「开始加载」将继续扫描并解析本案「文书资料」。'
+            ? '已暂停自动加载。点击「开始解析」将继续扫描并解析本案「文书资料」。'
             : '已自动加载本案「文书资料」。新上传的文件会自动解析并进入索引。'}
         </div>
         {notice && (
