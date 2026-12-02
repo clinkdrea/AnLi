@@ -370,6 +370,18 @@ export function createManualDoc(caseId: number, title: string, content: string):
 
 // 把案件现有文件与案情记录全部入队；已存在的文档重置为待索引
 export function enqueueAllSources(caseId: number): { files: number; notes: number } {
+  // 清理已从案件文件夹/案情记录中删除、但知识库仍残留的孤儿文档
+  db.prepare(
+    `DELETE FROM kb_docs
+     WHERE case_id = ? AND source_type = 'file'
+       AND NOT EXISTS (SELECT 1 FROM file_records f WHERE f.id = CAST(kb_docs.source_id AS INTEGER))`
+  ).run(caseId);
+  db.prepare(
+    `DELETE FROM kb_docs
+     WHERE case_id = ? AND source_type = 'note'
+       AND NOT EXISTS (SELECT 1 FROM case_notes n WHERE n.id = CAST(kb_docs.source_id AS INTEGER))`
+  ).run(caseId);
+
   const files = db.prepare('SELECT id, file_name FROM file_records WHERE case_id = ?').all(caseId) as any[];
   let fileCount = 0;
   for (const f of files) {
