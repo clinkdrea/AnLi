@@ -20,6 +20,20 @@ function canAccessCase(req: FastifyRequest, reply: FastifyReply, caseId: number)
 
 const NO_PARSE_EXT = new Set(['txt', 'md', 'markdown', 'csv', 'json', 'log', 'docx']);
 
+// 前端筛选用：把解析状态和索引状态合并成用户能理解的阶段
+function displayStageKey(d: any): string {
+  if (d.parse_status === 'failed') return 'parse_failed';
+  if (d.parse_status === 'running') return 'parsing';
+  if (d.parse_status === 'waiting') return 'waiting';
+  if (d.parse_status === 'deferred') return 'deferred';
+  if (d.parse_status === 'none') return 'parse_pending';
+  if (d.status === 'ready') return 'ready';
+  if (d.status === 'indexing') return 'indexing';
+  if (d.status === 'failed') return 'index_failed';
+  if (d.status === 'skipped') return 'waiting';
+  return 'index_pending';
+}
+
 // 把 OCR 任务状态映射成前端可直接展示的解析阶段
 function computeParseStatus(d: any): string {
   if (d.source_type !== 'file') return 'text';
@@ -81,6 +95,22 @@ export default async function kbRoutes(app: FastifyInstance) {
     const parseStats: Record<string, number> = {};
     for (const d of allDocs) parseStats[d.parse_status] = (parseStats[d.parse_status] || 0) + 1;
 
+    const { type, stage, q } = req.query as any;
+    let filtered = allDocs;
+    if (type && type !== 'all') {
+      filtered = filtered.filter((d) => d.source_type === type);
+    }
+    if (stage && stage !== 'all') {
+      filtered = filtered.filter((d) => displayStageKey(d) === stage);
+    }
+    if (q && String(q).trim()) {
+      const kw = String(q).trim().toLowerCase();
+      filtered = filtered.filter((d) =>
+        String(d.title || '').toLowerCase().includes(kw)
+        || String(d.file_name || '').toLowerCase().includes(kw)
+      );
+    }
+
     const limitRaw = Number((req.query as any).limit);
     const limit = Math.min(Math.max(Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : 300, 1), 10_000);
 
@@ -93,8 +123,9 @@ export default async function kbRoutes(app: FastifyInstance) {
     const caseRow = db.prepare('SELECT kb_enabled, kb_paused FROM cases WHERE id = ?').get(cid) as any;
 
     return {
-      docs: allDocs.slice(0, limit),
-      total: allDocs.length,
+      docs: filtered.slice(0, limit),
+      total: filtered.length,
+      totalAll: allDocs.length,
       parseStats,
       stats,
       totalChunks: Number(totalChunks),

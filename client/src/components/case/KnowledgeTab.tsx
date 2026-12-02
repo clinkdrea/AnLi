@@ -81,6 +81,7 @@ function docStage(d: KbDoc): { label: string; cls: string; detail?: string } {
 export default function KnowledgeTab({ caseId }: { caseId: string }) {
   const [docs, setDocs] = useState<KbDoc[]>([]);
   const [totalDocs, setTotalDocs] = useState(0);
+  const [totalAll, setTotalAll] = useState(0);
   const [parseStats, setParseStats] = useState<Record<string, number>>({});
   const [stats, setStats] = useState<Record<string, number>>({});
   const [totalChunks, setTotalChunks] = useState(0);
@@ -90,7 +91,7 @@ export default function KnowledgeTab({ caseId }: { caseId: string }) {
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const [showAll, setShowAll] = useState(false);
+  const [filters, setFilters] = useState({ type: 'all', stage: 'all', q: '' });
 
   const [q, setQ] = useState('');
   const [results, setResults] = useState<any[]>([]);
@@ -105,13 +106,19 @@ export default function KnowledgeTab({ caseId }: { caseId: string }) {
   const load = async () => {
     setLoading(true);
     try {
-      const limit = showAll ? 10000 : RECENT_LIMIT;
+      const hasFilter = filters.type !== 'all' || filters.stage !== 'all' || !!filters.q.trim();
+      const params = new URLSearchParams({ limit: hasFilter ? '10000' : String(RECENT_LIMIT) });
+      if (filters.type !== 'all') params.set('type', filters.type);
+      if (filters.stage !== 'all') params.set('stage', filters.stage);
+      if (filters.q.trim()) params.set('q', filters.q.trim());
+
       const [d, s] = await Promise.all([
-        api(`/cases/${caseId}/kb/docs?limit=${limit}`),
+        api(`/cases/${caseId}/kb/docs?${params.toString()}`),
         api('/ai/kb/status'),
       ]);
       setDocs(d.docs || []);
       setTotalDocs(d.total || 0);
+      setTotalAll(d.totalAll || 0);
       setParseStats(d.parseStats || {});
       setStats(d.stats || {});
       setTotalChunks(d.totalChunks || 0);
@@ -126,10 +133,13 @@ export default function KnowledgeTab({ caseId }: { caseId: string }) {
   };
 
   useEffect(() => {
-    load();
-    const timer = setInterval(load, 10000);
-    return () => clearInterval(timer);
-  }, [caseId, showAll]);
+    const timer = setTimeout(load, 250);
+    const interval = setInterval(load, 10000);
+    return () => {
+      clearTimeout(timer);
+      clearInterval(interval);
+    };
+  }, [caseId, filters.type, filters.stage, filters.q]);
 
   const pauseKb = async () => {
     setBusy('pause');
@@ -207,7 +217,8 @@ export default function KnowledgeTab({ caseId }: { caseId: string }) {
   };
 
   const embedReady = !!kbStatus && (kbStatus.modelReady || kbStatus.remoteConfigured);
-  const docTotal = totalDocs;
+  const docTotal = totalAll;
+  const hasFilter = filters.type !== 'all' || filters.stage !== 'all' || !!filters.q.trim();
   const parseWaiting = parseStats.waiting || 0;
   const parseRunning = parseStats.running || 0;
   const parseNone = parseStats.none || 0;
@@ -306,25 +317,56 @@ export default function KnowledgeTab({ caseId }: { caseId: string }) {
 
       {/* 中：文档与解析进度 */}
       <div className="bg-white rounded shadow flex flex-col min-w-0 xl:h-full xl:min-h-0 xl:overflow-hidden">
-        <div className="shrink-0 p-4 pb-2 flex items-center justify-between gap-3">
-          <div>
+        <div className="shrink-0 p-4 pb-2">
+          <div className="flex items-baseline justify-between gap-3">
             <h3 className="font-bold">文档与解析进度</h3>
-            <p className="text-[11px] text-slate-400 mt-0.5">
-              共 {totalDocs} 条，当前显示 {docs.length} 条
-            </p>
+            <span className="text-[11px] text-slate-400">
+              {hasFilter
+                ? `筛选结果 ${totalDocs} 条 / 全部 ${totalAll} 条`
+                : `共 ${totalAll} 条，当前显示 ${docs.length} 条`}
+            </span>
           </div>
-          {totalDocs > RECENT_LIMIT && (
-            <button onClick={() => setShowAll((v) => !v)}
-              className="text-xs px-3 py-1.5 border border-slate-300 rounded hover:bg-slate-50 shrink-0">
-              {showAll ? `只看最近 ${RECENT_LIMIT} 条` : `显示全部 ${totalDocs} 条`}
-            </button>
-          )}
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <select value={filters.type}
+              onChange={(e) => setFilters({ ...filters, type: e.target.value })}
+              className="text-xs border border-slate-300 rounded px-2 py-1.5 bg-white">
+              <option value="all">全部类型</option>
+              <option value="file">文书资料</option>
+              <option value="note">案情记录</option>
+            </select>
+            <select value={filters.stage}
+              onChange={(e) => setFilters({ ...filters, stage: e.target.value })}
+              className="text-xs border border-slate-300 rounded px-2 py-1.5 bg-white">
+              <option value="all">全部状态</option>
+              <option value="parse_pending">待解析</option>
+              <option value="waiting">排队解析</option>
+              <option value="parsing">解析中</option>
+              <option value="deferred">待分批</option>
+              <option value="parse_failed">解析失败</option>
+              <option value="index_pending">待索引</option>
+              <option value="indexing">索引中</option>
+              <option value="ready">已就绪</option>
+              <option value="index_failed">索引失败</option>
+            </select>
+            <input value={filters.q}
+              onChange={(e) => setFilters({ ...filters, q: e.target.value })}
+              placeholder="筛选文件名 / 案情记录…"
+              className="flex-1 min-w-[140px] text-xs border border-slate-300 rounded px-2.5 py-1.5" />
+            {hasFilter && (
+              <button onClick={() => setFilters({ type: 'all', stage: 'all', q: '' })}
+                className="text-xs px-2.5 py-1.5 text-slate-500 hover:text-slate-700 border border-slate-300 rounded">
+                清除
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="flex-1 min-h-0 px-4 pb-4 xl:overflow-y-auto">
         {docs.length === 0 ? (
           <div className="text-sm text-slate-400 py-12 text-center leading-relaxed">
-            暂无索引文档。请先在「文书资料」中上传文件或添加案情记录；进入知识库后会自动加载并解析，不需要手动入库。
+            {hasFilter && totalAll > 0
+              ? '没有符合筛选条件的文档，试试调整或清除筛选。'
+              : '暂无索引文档。请先在「文书资料」中上传文件或添加案情记录；进入知识库后会自动加载并解析，不需要手动入库。'}
           </div>
         ) : (
           <div className="divide-y">
