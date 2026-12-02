@@ -48,6 +48,8 @@ const SOURCE_LABEL: Record<string, string> = {
   note: '案情记录',
 };
 
+const RECENT_LIMIT = 300;
+
 function docStage(d: KbDoc): { label: string; cls: string; detail?: string } {
   if (d.parse_status === 'deferred') {
     return { label: '待分批', cls: 'bg-amber-100 text-amber-700', detail: '超过单次解析上限' };
@@ -103,7 +105,7 @@ export default function KnowledgeTab({ caseId }: { caseId: string }) {
   const load = async () => {
     setLoading(true);
     try {
-      const limit = showAll ? 10000 : 300;
+      const limit = showAll ? 10000 : RECENT_LIMIT;
       const [d, s] = await Promise.all([
         api(`/cases/${caseId}/kb/docs?limit=${limit}`),
         api('/ai/kb/status'),
@@ -311,10 +313,10 @@ export default function KnowledgeTab({ caseId }: { caseId: string }) {
               共 {totalDocs} 条，当前显示 {docs.length} 条
             </p>
           </div>
-          {totalDocs > docs.length && (
+          {totalDocs > RECENT_LIMIT && (
             <button onClick={() => setShowAll((v) => !v)}
               className="text-xs px-3 py-1.5 border border-slate-300 rounded hover:bg-slate-50 shrink-0">
-              {showAll ? '只看最近' : '显示全部'}
+              {showAll ? `只看最近 ${RECENT_LIMIT} 条` : `显示全部 ${totalDocs} 条`}
             </button>
           )}
         </div>
