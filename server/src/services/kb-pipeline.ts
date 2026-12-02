@@ -6,17 +6,18 @@ import { execFile } from 'node:child_process';
 import { db } from '../db/schema.js';
 import { config } from '../config.js';
 import { caseDir } from './settings.js';
-import { startJob } from './ocr-scheduler.js';
+import { startJob, cancelJobs } from './ocr-scheduler.js';
 import {
   enqueueFileIndex, enqueueNoteIndex, isSupportedFile, enableKbForCase,
 } from './kb-ingest.js';
 
-export type ParseState = 'text' | 'ocr_done' | 'queued' | 'running' | 'failed';
+export type ParseState = 'text' | 'ocr_done' | 'queued' | 'running' | 'failed' | 'deferred';
 
 export interface ParseResult {
   state: ParseState;
   jobId?: number;
   message?: string;
+  created?: boolean; // 本次是否为新建 OCR 任务
 }
 
 const NO_PARSE_EXTS = new Set(['.txt', '.md', '.markdown', '.csv', '.json', '.log', '.docx']);
@@ -95,7 +96,10 @@ async function createOcrJob(file: any, absPath: string, userId?: number): Promis
 }
 
 // 判断单个文件如何进入知识库，必要时自动创建并启动 OCR 任务
-export async function ensureFileParse(fileId: number, opts: { userId?: number; retryFailed?: boolean } = {}): Promise<ParseResult> {
+export async function ensureFileParse(
+  fileId: number,
+  opts: { userId?: number; retryFailed?: boolean; newJobBudget?: number } = {},
+): Promise<ParseResult> {
   const file = db.prepare(
     `SELECT fr.*, c.folder_path FROM file_records fr
      JOIN cases c ON c.id = fr.case_id WHERE fr.id = ?`
@@ -134,9 +138,14 @@ export async function ensureFileParse(fileId: number, opts: { userId?: number; r
     }
   }
 
+  // 单次入库预算用完：只标记待分批，不继续堆 OCR 任务
+  if (opts.newJobBudget !== undefined && opts.newJobBudget <= 0) {
+    return { state: 'deferred', message: '超过单次解析上限，请再次点击一键入库分批处理' };
+  }
+
   const jobId = await createOcrJob(file, absPath, opts.userId);
   startJob(jobId).catch(() => {});
-  return { state: 'queued', jobId };
+  return { state: 'queued', jobId, created: true };
 }
 
 function applyParseState(caseId: number, fileId: number, r: ParseResult) {
@@ -155,6 +164,15 @@ function applyParseState(caseId: number, fileId: number, r: ParseResult) {
        SET status = 'skipped', error = '等待自动解析完成', content_hash = '', updated_at = datetime('now')
        WHERE case_id = ? AND source_type = 'file' AND source_id = ?`
     ).run(caseId, sourceId);
+    return;
+  }
+
+  if (r.state === 'deferred') {
+    db.prepare(
+      `UPDATE kb_docs
+       SET status = 'skipped', error = ?, content_hash = '', updated_at = datetime('now')
+       WHERE case_id = ? AND source_type = 'file' AND source_id = ?`
+    ).run(r.message || '超过单次解析上限', caseId, sourceId);
     return;
   }
 
@@ -181,7 +199,10 @@ export interface IngestStats {
   parseQueued: number;
   parseRunning: number;
   parseFailed: number;
+  parseDeferred: number;
   textReady: number;
+  backlog: number;
+  maxAutoParse: number;
 }
 
 // 一键入库：发现案件文件与案情记录，自动解析需要 OCR 的文件，再交给索引 worker
@@ -201,11 +222,21 @@ export async function syncCaseForIngest(caseId: number, userId?: number): Promis
        AND NOT EXISTS (SELECT 1 FROM case_notes n WHERE n.id = CAST(kb_docs.source_id AS INTEGER))`
   ).run(caseId);
 
+  const maxAutoParse = Math.max(1, config.KB_MAX_AUTO_PARSE);
+  const backlog = (db.prepare(
+    "SELECT COUNT(*) AS c FROM ocr_jobs WHERE case_id = ? AND status IN ('pending','processing','paused')"
+  ).get(caseId) as any)?.c || 0;
+  let budget = Math.max(0, maxAutoParse - Number(backlog));
+
   const stats: IngestStats = {
-    files: 0, notes: 0, parseQueued: 0, parseRunning: 0, parseFailed: 0, textReady: 0,
+    files: 0, notes: 0, parseQueued: 0, parseRunning: 0, parseFailed: 0,
+    parseDeferred: 0, textReady: 0, backlog: Number(backlog), maxAutoParse,
   };
 
-  const files = db.prepare('SELECT id, file_name FROM file_records WHERE case_id = ?').all(caseId) as any[];
+  // 小文件优先，先出结果，避免被超大 PDF 堵住
+  const files = db.prepare(
+    'SELECT id, file_name FROM file_records WHERE case_id = ? ORDER BY COALESCE(size, 0) ASC, id ASC'
+  ).all(caseId) as any[];
   for (const f of files) {
     if (!isSupportedFile(f.file_name)) continue;
     // 单个文件异常不能中断整案入库
@@ -213,11 +244,13 @@ export async function syncCaseForIngest(caseId: number, userId?: number): Promis
       enqueueFileIndex(caseId, f.id, { force: true });
       stats.files++;
 
-      const r = await ensureFileParse(f.id, { userId });
+      const r = await ensureFileParse(f.id, { userId, newJobBudget: budget });
+      if (r.created) budget--;
       applyParseState(caseId, f.id, r);
       if (r.state === 'queued') stats.parseQueued++;
       else if (r.state === 'running') stats.parseRunning++;
       else if (r.state === 'failed') stats.parseFailed++;
+      else if (r.state === 'deferred') stats.parseDeferred++;
       else stats.textReady++;
     } catch (e: any) {
       stats.parseFailed++;
@@ -257,4 +290,23 @@ export async function retryDocParse(caseId: number, docId: number, userId?: numb
   const r = await ensureFileParse(Number(doc.source_id), { userId, retryFailed: true });
   applyParseState(caseId, Number(doc.source_id), r);
   return r;
+}
+
+// 停止本案排队/进行中的解析任务，清空解析队列，文档回到待解析状态
+export function cancelCaseParse(caseId: number): { cancelled: number } {
+  const jobs = db.prepare(
+    "SELECT id FROM ocr_jobs WHERE case_id = ? AND status IN ('pending','processing','paused')"
+  ).all(caseId) as any[];
+  const ids = jobs.map((j) => Number(j.id));
+  if (!ids.length) return { cancelled: 0 };
+
+  cancelJobs(ids);
+  const placeholders = ids.map(() => '?').join(',');
+  db.prepare(
+    `UPDATE kb_docs
+     SET status = 'skipped', parse_job_id = NULL, error = '已停止解析，可重新一键入库', updated_at = datetime('now')
+     WHERE case_id = ? AND parse_job_id IN (${placeholders})`
+  ).run(caseId, ...ids);
+
+  return { cancelled: ids.length };
 }

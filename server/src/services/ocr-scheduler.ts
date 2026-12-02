@@ -501,6 +501,28 @@ export function cancelJob(jobId: number): boolean {
   return true;
 }
 
+// 批量取消：用于知识库「停止待解析」，一次性清空某案件的大量排队任务
+export function cancelJobs(jobIds: number[]): number {
+  const set = new Set(jobIds.map(Number));
+  for (let i = waitingQueue.length - 1; i >= 0; i--) {
+    if (set.has(waitingQueue[i])) waitingQueue.splice(i, 1);
+  }
+  for (const id of set) {
+    runningFns.delete(id);
+    const proc = activeProcesses.get(id);
+    if (proc) {
+      try {
+        proc.kill('SIGUSR2');
+        setTimeout(() => { try { proc.kill('SIGKILL'); } catch {} }, 3000);
+      } catch {}
+    }
+    activeProcesses.delete(id);
+    updateJob(id, { status: 'canceled', error_msg: '用户取消', progress_pid: null });
+  }
+  tryDispatch();
+  return set.size;
+}
+
 export function retryJob(jobId: number): Promise<void> {
   // 先清队列（如果之前在排队）
   const queueIdx = waitingQueue.indexOf(jobId);

@@ -61,4 +61,6 @@ export const config = {
   KB_INDEX_BATCH: Number(process.env.KB_INDEX_BATCH || 10),
   // 知识库自动解析引擎：rapidocr 通用；docling 更适合版面/表格复杂的 PDF
   KB_OCR_ENGINE: process.env.KB_OCR_ENGINE || 'rapidocr',
+  // 单次「一键入库」最多新建多少个解析任务，避免大案卷一次堆积几千个 OCR 任务
+  KB_MAX_AUTO_PARSE: Number(process.env.KB_MAX_AUTO_PARSE || 100),
 };

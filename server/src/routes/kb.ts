@@ -6,7 +6,9 @@ import { logAudit } from '../services/audit.js';
 import { getEmbeddingStatus } from '../services/embeddings.js';
 import { retrieve } from '../services/kb.js';
 import { createManualDoc } from '../services/kb-ingest.js';
-import { syncCaseForIngest, retryDocParse, type ParseResult } from '../services/kb-pipeline.js';
+import {
+  syncCaseForIngest, retryDocParse, cancelCaseParse, type ParseResult,
+} from '../services/kb-pipeline.js';
 
 function canAccessCase(req: FastifyRequest, reply: FastifyReply, caseId: number): boolean {
   if (req.user!.role !== 'admin' && !isCaseMember(req.user!.id, caseId)) {
@@ -21,6 +23,7 @@ const NO_PARSE_EXT = new Set(['txt', 'md', 'markdown', 'csv', 'json', 'log', 'do
 // 把 OCR 任务状态映射成前端可直接展示的解析阶段
 function computeParseStatus(d: any): string {
   if (d.source_type !== 'file') return 'text';
+  if (d.status === 'skipped' && String(d.error || '').includes('单次解析上限')) return 'deferred';
   if (d.status === 'ready') return 'done';
   const ext = String(d.file_name || '').toLowerCase().split('.').pop() || '';
   if (NO_PARSE_EXT.has(ext)) return 'text';
@@ -70,7 +73,12 @@ export default async function kbRoutes(app: FastifyInstance) {
        ORDER BY d.updated_at DESC, d.id DESC`
     ).all(cid) as any[];
 
-    const docs = rows.map((d) => ({ ...d, parse_status: computeParseStatus(d) }));
+    const allDocs = rows.map((d) => ({ ...d, parse_status: computeParseStatus(d) }));
+    const parseStats: Record<string, number> = {};
+    for (const d of allDocs) parseStats[d.parse_status] = (parseStats[d.parse_status] || 0) + 1;
+
+    const limitRaw = Number((req.query as any).limit);
+    const limit = Math.min(Math.max(Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : 300, 1), 10_000);
 
     const statRows = db.prepare(
       'SELECT status, COUNT(*) AS count FROM kb_docs WHERE case_id = ? GROUP BY status'
@@ -81,7 +89,10 @@ export default async function kbRoutes(app: FastifyInstance) {
     const caseRow = db.prepare('SELECT kb_enabled FROM cases WHERE id = ?').get(cid) as any;
 
     return {
-      docs, stats,
+      docs: allDocs.slice(0, limit),
+      total: allDocs.length,
+      parseStats,
+      stats,
       totalChunks: Number(totalChunks),
       enabled: !!caseRow?.kb_enabled,
     };
@@ -127,6 +138,16 @@ export default async function kbRoutes(app: FastifyInstance) {
     } catch (e: any) {
       return reply.status(503).send({ error: e?.message || '检索失败' });
     }
+  });
+
+  // 停止本案排队/进行中的解析任务
+  app.post('/api/cases/:id/kb/cancel-parse', async (req, reply) => {
+    const cid = Number((req.params as any).id);
+    if (!canAccessCase(req, reply, cid)) return;
+
+    const r = cancelCaseParse(cid);
+    logAudit(req.user!.id, 'kb_cancel_parse', 'case', cid, `cancelled=${r.cancelled}`);
+    return { ok: true, ...r };
   });
 
   // 单文档重试：解析失败会重新创建 OCR 任务；解析完成则重新索引
