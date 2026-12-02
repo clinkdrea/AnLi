@@ -57,9 +57,10 @@ export default function AIAssistant() {
     try {
       const d = await api('/ai/status');
       setOllamaOnline(d.ollama?.online ?? false);
-      setInstalledModels((d.ollama?.models || []).map((m: any) => m.name));
-      const merged = Array.from(new Set([...(d.models || []), ...(d.ollama?.models || []).map((m: any) => m.name)]));
-      setModels(merged);
+      const installed: string[] = (d.ollama?.models || []).map((m: any) => m.name);
+      setInstalledModels(installed);
+      // 只列出本机 ollama 已安装的模型；ollama 不可用时回退配置列表（外部接口模式）
+      setModels(installed.length > 0 || d.ollama?.online ? installed : (d.models || []));
       setComplaintReady(d.complaintReady);
     } catch { /* ignore */ }
     try {
@@ -273,6 +274,9 @@ export default function AIAssistant() {
               disabled={!activeId}
               className="border border-slate-300 rounded px-2 py-1.5 text-sm disabled:opacity-50">
               {!threadModel && <option value="">默认模型</option>}
+              {threadModel && !models.includes(threadModel) && (
+                <option value={threadModel}>{threadModel}（未安装）</option>
+              )}
               {models.map((m) => <option key={m} value={m}>{m}</option>)}
             </select>
           </div>

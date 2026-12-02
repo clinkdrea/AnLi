@@ -7,7 +7,6 @@ export default function AITab({ caseId }: { caseId: string }) {
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [models, setModels] = useState<string[]>([]);
-  const [installedModels, setInstalledModels] = useState<string[]>([]);
   const [defaultModel, setDefaultModel] = useState('');
   const [model, setModel] = useState('');
   const endRef = useRef<HTMLDivElement>(null);
@@ -22,11 +21,9 @@ export default function AITab({ caseId }: { caseId: string }) {
   useEffect(() => {
     api('/ai/status').then((d) => {
       setDefaultModel(d.defaultModel || '');
-      setInstalledModels((d.ollama?.models || []).map((m: any) => m.name));
-      setModels(Array.from(new Set([
-        ...(d.models || []),
-        ...(d.ollama?.models || []).map((m: any) => m.name),
-      ])));
+      const installed: string[] = (d.ollama?.models || []).map((m: any) => m.name);
+      // 只列出本机 ollama 已安装的模型；ollama 不可用时回退配置列表（外部接口模式）
+      setModels(installed.length || d.ollama?.online ? installed : (d.models || []));
     }).catch(() => {});
   }, []);
 
@@ -50,8 +47,6 @@ export default function AITab({ caseId }: { caseId: string }) {
     } finally { setLoading(false); }
   };
 
-  const modelMissing = !!model && installedModels.length > 0 && !installedModels.includes(model);
-
   return (
     <div className="flex flex-col h-full">
       <div className="shrink-0 flex items-center gap-2 mb-2 text-xs text-slate-500">
@@ -60,13 +55,11 @@ export default function AITab({ caseId }: { caseId: string }) {
         <select value={model} onChange={(e) => setModel(e.target.value)}
           className="border border-slate-300 rounded px-2 py-1 text-xs bg-white max-w-[260px]">
           <option value="">默认模型{defaultModel ? `（${defaultModel}）` : ''}</option>
+          {model && !models.includes(model) && (
+            <option value={model}>{model}（未安装）</option>
+          )}
           {models.map((m) => <option key={m} value={m}>{m}</option>)}
         </select>
-        {modelMissing && (
-          <span className="text-red-600">
-            本地未安装，请执行 <code className="bg-white px-1 rounded">ollama pull {model}</code>
-          </span>
-        )}
       </div>
 
       <div className="flex-1 overflow-auto bg-white rounded shadow p-4 space-y-3">
