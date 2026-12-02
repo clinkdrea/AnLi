@@ -419,18 +419,23 @@ function finalizeJob(jobId: number) {
   });
 
   // 如果关联了 file_id，同步写入 file_ocr_text（供 AI 助手使用）
+  // 注意：这里的数据库异常不能抛到 uncaughtException，否则会中断整个服务
   if (job.file_id) {
-    const exists = db.prepare('SELECT 1 FROM file_ocr_text WHERE file_id = ?').get(job.file_id);
-    if (exists) {
-      runSync('UPDATE file_ocr_text SET ocr_status = ?, ocr_text = ?, updated_at = datetime("now") WHERE file_id = ?',
-        ['done', merged, job.file_id]);
-    } else {
-      runSync('INSERT INTO file_ocr_text (file_id, ocr_status, ocr_text) VALUES (?, ?, ?)',
-        [job.file_id, 'done', merged]);
+    try {
+      const exists = db.prepare('SELECT 1 FROM file_ocr_text WHERE file_id = ?').get(job.file_id);
+      if (exists) {
+        runSync("UPDATE file_ocr_text SET ocr_status = ?, ocr_text = ?, updated_at = datetime('now') WHERE file_id = ?",
+          ['done', merged, job.file_id]);
+      } else {
+        runSync('INSERT INTO file_ocr_text (file_id, ocr_status, ocr_text) VALUES (?, ?, ?)',
+          [job.file_id, 'done', merged]);
+      }
+      // OCR 完成后自动触发该文件的知识库索引
+      const fileRow = db.prepare('SELECT case_id FROM file_records WHERE id = ?').get(job.file_id) as any;
+      if (fileRow?.case_id) enqueueFileIndex(fileRow.case_id, job.file_id);
+    } catch (e: any) {
+      console.error(`[OCR] finalizeJob 同步文件文本失败 job=${jobId}:`, e?.message || e);
     }
-    // OCR 完成后自动触发该文件的知识库索引
-    const fileRow = db.prepare('SELECT case_id FROM file_records WHERE id = ?').get(job.file_id) as any;
-    if (fileRow?.case_id) enqueueFileIndex(fileRow.case_id, job.file_id);
   }
 }
 

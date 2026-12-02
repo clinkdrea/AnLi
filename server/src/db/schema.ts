@@ -16,6 +16,8 @@ if (!fs.existsSync(TEMPLATES_DIR)) fs.mkdirSync(TEMPLATES_DIR, { recursive: true
 const db = new DatabaseSync(path.join(DATA_DIR, 'anli.db'));
 db.exec('PRAGMA journal_mode = WAL');
 db.exec('PRAGMA foreign_keys = ON');
+// 多个后台任务（OCR / 知识库索引）同时写入时，等待而不是立即抛 SQLITE_BUSY
+db.exec('PRAGMA busy_timeout = 5000');
 
 export function initDb() {
   db.exec(`

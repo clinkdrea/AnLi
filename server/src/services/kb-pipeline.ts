@@ -208,15 +208,24 @@ export async function syncCaseForIngest(caseId: number, userId?: number): Promis
   const files = db.prepare('SELECT id, file_name FROM file_records WHERE case_id = ?').all(caseId) as any[];
   for (const f of files) {
     if (!isSupportedFile(f.file_name)) continue;
-    enqueueFileIndex(caseId, f.id, { force: true });
-    stats.files++;
+    // 单个文件异常不能中断整案入库
+    try {
+      enqueueFileIndex(caseId, f.id, { force: true });
+      stats.files++;
 
-    const r = await ensureFileParse(f.id, { userId });
-    applyParseState(caseId, f.id, r);
-    if (r.state === 'queued') stats.parseQueued++;
-    else if (r.state === 'running') stats.parseRunning++;
-    else if (r.state === 'failed') stats.parseFailed++;
-    else stats.textReady++;
+      const r = await ensureFileParse(f.id, { userId });
+      applyParseState(caseId, f.id, r);
+      if (r.state === 'queued') stats.parseQueued++;
+      else if (r.state === 'running') stats.parseRunning++;
+      else if (r.state === 'failed') stats.parseFailed++;
+      else stats.textReady++;
+    } catch (e: any) {
+      stats.parseFailed++;
+      db.prepare(
+        `UPDATE kb_docs SET status = 'failed', error = ?, updated_at = datetime('now')
+         WHERE case_id = ? AND source_type = 'file' AND source_id = ?`
+      ).run(String(e?.message || e).slice(0, 500), caseId, String(f.id));
+    }
   }
 
   const notes = db.prepare('SELECT id FROM case_notes WHERE case_id = ?').all(caseId) as any[];
