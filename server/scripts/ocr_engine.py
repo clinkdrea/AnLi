@@ -239,6 +239,8 @@ def _qwen_vl_generate(image_bytes: bytes, model: str, prompt: str, timeout: int 
 
     base = os.environ.get('OLLAMA_URL', 'http://127.0.0.1:11434').rstrip('/')
     img64 = base64.b64encode(image_bytes).decode('ascii')
+    # 本机 Ollama 必须绕过系统代理，否则 macOS 代理会把 localhost 请求转发到代理端口卡住
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     text = ''
     done_reason = None
@@ -256,8 +258,8 @@ def _qwen_vl_generate(image_bytes: bytes, model: str, prompt: str, timeout: int 
             'think': False,
             'options': {
                 'temperature': 0.1,
-                'num_predict': 8192,
-                'num_ctx': 16384,
+                'num_predict': 12288,
+                'num_ctx': 20480,
             },
         }
         req = urllib.request.Request(
@@ -267,7 +269,7 @@ def _qwen_vl_generate(image_bytes: bytes, model: str, prompt: str, timeout: int 
             method='POST',
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with opener.open(req, timeout=timeout) as resp:
                 body = json.loads(resp.read().decode('utf-8'))
         except urllib.error.HTTPError as e:
             detail = e.read().decode('utf-8', 'ignore')[:500]

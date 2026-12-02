@@ -249,6 +249,9 @@ async function runJob(jobId: number): Promise<void> {
           MINERU_API_TOKEN: resolveMineruApiToken(),
           // 数据目录（MinerU 不需要，但其他引擎可能用到）
           ANLI_DATA_DIR: DATA_DIR,
+          // 本机服务（Ollama 等）绕过系统代理，避免 localhost 请求被代理卡住
+          NO_PROXY: '127.0.0.1,localhost,::1',
+          no_proxy: '127.0.0.1,localhost,::1',
         },
       });
     } catch (err: any) {
@@ -300,10 +303,25 @@ async function runJob(jobId: number): Promise<void> {
         // 正常退出 → 可能全部完成，也可能暂停后恢复时 kill 了
         const j = getJob(jobId);
         if (j?.status === 'processing') {
-          // 检查是否真的全完成
-          const maxP = db.prepare('SELECT COALESCE(MAX(page_num), 0) as m FROM ocr_pages WHERE job_id = ?').get(jobId) as any;
-          if (maxP.m >= j.total_pages) {
+          const st = db.prepare(
+            `SELECT
+               SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END) AS done,
+               SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed
+             FROM ocr_pages WHERE job_id = ?`
+          ).get(jobId) as any;
+          const donePages = Number(st?.done || 0);
+          const failedPages = Number(st?.failed || 0);
+          if (donePages >= j.total_pages) {
             finalizeJob(jobId);
+          } else if (donePages + failedPages >= j.total_pages) {
+            // 引擎已处理完全部页，但没有任何一页成功 → 标记失败，避免空文本被当作已完成
+            const pageErr = db.prepare(
+              "SELECT error_msg FROM ocr_pages WHERE job_id = ? AND status = 'failed' AND error_msg IS NOT NULL ORDER BY page_num DESC LIMIT 1"
+            ).get(jobId) as any;
+            updateJob(jobId, {
+              status: 'failed',
+              error_msg: (pageErr?.error_msg || '所有页面解析失败').slice(-500),
+            });
           } else {
             // 进程被外部终止（比如服务重启），标记为暂停等待续跑
             updateJob(jobId, { status: 'paused', error_msg: '进程意外终止，可恢复' });
@@ -372,7 +390,6 @@ function handleEngineEvent(jobId: number, evt: any, outDir: string) {
       const j = getJob(jobId);
       if (j) {
         updateJob(jobId, {
-          done_pages: Math.min((j.done_pages || 0) + 1, j.total_pages),
           failed_pages: (j.failed_pages || 0) + 1,
         });
       }
@@ -411,7 +428,17 @@ function finalizeJob(jobId: number) {
     .prepare('SELECT page_num, text FROM ocr_pages WHERE job_id = ? AND status = ? ORDER BY page_num')
     .all(jobId, 'done') as { page_num: number; text: string }[];
 
-  const merged = pages.map((p) => p.text).join('\n\n');
+  const merged = pages.map((p) => p.text).join('\n\n').trim();
+
+  // 空结果不应标记为完成，否则文档会被当作「已就绪」但内容为空
+  if (!merged) {
+    updateJob(jobId, {
+      status: 'failed',
+      error_msg: '解析结果为空，请重试或更换解析引擎',
+      finished_at: new Date().toISOString(),
+    });
+    return;
+  }
 
   updateJob(jobId, {
     status: 'done',
