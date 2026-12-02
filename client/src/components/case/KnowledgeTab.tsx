@@ -210,10 +210,10 @@ export default function KnowledgeTab({ caseId }: { caseId: string }) {
   const canStop = parseWaiting + parseRunning > 0;
 
   return (
-    <div className="grid grid-cols-1 xl:grid-cols-[300px_minmax(0,1fr)_360px] gap-4 items-start">
+    <div className="grid grid-cols-1 xl:grid-cols-[300px_minmax(0,1fr)_360px] gap-4 xl:h-full xl:min-h-0 xl:grid-rows-1">
       {/* 左：状态与操作 */}
-      <div className="bg-white rounded shadow p-4 xl:sticky xl:top-4 space-y-3">
-        <div>
+      <div className="bg-white rounded shadow flex flex-col xl:h-full xl:min-h-0 xl:overflow-hidden">
+        <div className="shrink-0 p-4 pb-2">
           <div className="flex items-center gap-2">
             <Database className="w-5 h-5 text-amber-500" />
             <h3 className="font-bold">案件知识库</h3>
@@ -223,6 +223,7 @@ export default function KnowledgeTab({ caseId }: { caseId: string }) {
           </p>
         </div>
 
+        <div className="flex-1 min-h-0 px-4 pb-4 space-y-3 xl:overflow-y-auto">
         <div className="space-y-2">
           <button onClick={ingest} disabled={!!busy}
             className="w-full flex items-center justify-center gap-1 text-xs px-3 py-2 bg-amber-500 hover:bg-amber-600 text-white rounded disabled:opacity-50">
@@ -291,11 +292,12 @@ export default function KnowledgeTab({ caseId }: { caseId: string }) {
           </div>
         )}
         {error && <div className="text-xs text-red-600">{error}</div>}
+        </div>
       </div>
 
       {/* 中：文档与解析进度 */}
-      <div className="bg-white rounded shadow p-4 min-w-0">
-        <div className="flex items-center justify-between gap-3 mb-3">
+      <div className="bg-white rounded shadow flex flex-col min-w-0 xl:h-full xl:min-h-0 xl:overflow-hidden">
+        <div className="shrink-0 p-4 pb-2 flex items-center justify-between gap-3">
           <div>
             <h3 className="font-bold">文档与解析进度</h3>
             <p className="text-[11px] text-slate-400 mt-0.5">
@@ -310,6 +312,7 @@ export default function KnowledgeTab({ caseId }: { caseId: string }) {
           )}
         </div>
 
+        <div className="flex-1 min-h-0 px-4 pb-4 xl:overflow-y-auto">
         {docs.length === 0 ? (
           <div className="text-sm text-slate-400 py-12 text-center leading-relaxed">
             暂无索引文档。请先在「文书资料」中上传文件，再点击左侧「一键入库」；扫描件会在后台自动解析，不需要再到 OCR 页面操作。
@@ -361,12 +364,15 @@ export default function KnowledgeTab({ caseId }: { caseId: string }) {
             })}
           </div>
         )}
+        </div>
       </div>
 
       {/* 右：检索测试 */}
-      <div className="bg-white rounded shadow p-4 xl:sticky xl:top-4">
-        <h3 className="font-bold mb-3">检索测试</h3>
-        <div className="flex flex-col gap-2 mb-3">
+      <div className="bg-white rounded shadow flex flex-col xl:h-full xl:min-h-0 xl:overflow-hidden">
+        <div className="shrink-0 p-4 pb-2">
+          <h3 className="font-bold">检索测试</h3>
+        </div>
+        <div className="shrink-0 px-4 pb-3 flex flex-col gap-2">
           <input value={q} onChange={(e) => setQ(e.target.value)}
             onKeyDown={(e) => e.key === 'Enter' && search()}
             placeholder="输入一个问题，看看会命中哪些案件片段…"
@@ -376,12 +382,13 @@ export default function KnowledgeTab({ caseId }: { caseId: string }) {
             <Search className={`w-4 h-4 ${searching ? 'animate-pulse' : ''}`} /> 检索
           </button>
         </div>
+        <div className="flex-1 min-h-0 px-4 pb-4 xl:overflow-y-auto">
         {results.length === 0 ? (
           <div className="text-xs text-slate-400 leading-relaxed">
             索引完成后，可在这里验证召回效果；检索结果不会发送给模型。
           </div>
         ) : (
-          <div className="space-y-2 max-h-[calc(100vh-220px)] overflow-y-auto pr-1">
+          <div className="space-y-2 pr-1">
             {results.map((c: any) => (
               <div key={c.chunkId} className="border rounded p-3 bg-slate-50">
                 <div className="text-xs font-medium text-slate-700">
@@ -395,6 +402,7 @@ export default function KnowledgeTab({ caseId }: { caseId: string }) {
             ))}
           </div>
         )}
+        </div>
       </div>
     </div>
   );
